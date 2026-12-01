@@ -4381,6 +4381,29 @@ function Get-NSPlanRecordLines {
     return , $out.ToArray()
 }
 
+# Get-NSPlanApproval <nightshift-dir> <key> - how the latest approved line of a staged plan's record
+# stands against the plan as it is now: an object with State (current or stale), Name, Approved and
+# Revision. An approval written without a revision reads as unknown, which is stale. $null when the
+# record holds no approval, the plan is not staged, or the layout keeps no records. Mirrors
+# ns_plan_approval.
+function Get-NSPlanApproval {
+    param([Parameter(Mandatory = $true)][string]$NightshiftDir, [Parameter(Mandatory = $true)][string]$Key)
+    $record = Get-NSPlanRecordFile $NightshiftDir $Key
+    if ($record.Length -eq 0 -or -not (Test-NSLayoutKey $NightshiftDir 'plans')) { return $null }
+    $plan = Join-Path (Get-NSLayoutPath $NightshiftDir 'plans') ($Key + '.md')
+    if (-not [IO.File]::Exists($plan) -or (Test-NSReparsePoint $plan)) { return $null }
+    $revision = ''
+    try { $revision = [string](Get-NSPlanRevision $plan) } catch { return $null }
+    $last = $null
+    foreach ($entry in (Get-NSPlanRecordLines $record)) {
+        if ($entry.Action -ceq 'approved') { $last = $entry }
+    }
+    if ($null -eq $last) { return $null }
+    $approved = $(if ($last.Revision.Length -gt 0) { $last.Revision } else { 'unknown' })
+    $state = $(if ($approved -ceq $revision) { 'current' } else { 'stale' })
+    return [pscustomobject]@{ State = $state; Name = $last.Name; Approved = $approved; Revision = $revision }
+}
+
 # Add-NSPlanRecord <workspace> <key> <action> <name> [extras] - append one attributed line to the
 # plan's record, creating it under its heading. Mirrors ns_plan_record_add.
 function Add-NSPlanRecord {

@@ -391,6 +391,31 @@ ns_plan_record_lines() {
   awk -v actions=" $NS_PLAN_ACTIONS " -f "$_ns_plan_room_dir/plan-room-record-lines.awk" "$1"
 }
 
+# ns_plan_approval <nightshift-dir> <key> — how the latest `approved` line of a staged plan's record
+# stands against the plan as it is now, tab-separated:
+#   current <name> <revision> <revision>           the approval names the revision the plan is at
+#   stale   <name> <approved revision> <revision>  the plan changed after that approval
+# An approval written without a revision reads as `unknown`, which is stale. Prints nothing when
+# the record holds no approval, the plan is not staged, or the layout keeps no records: a plan
+# nobody recorded an approval for has nothing to compare.
+ns_plan_approval() {
+  local record plan rev last who approved
+  record="$(ns_plan_record_file "$1" "$2")" || return 0
+  plan="$(ns_plans_dir "$1")/$2.md" || return 0
+  [ -f "$plan" ] && [ ! -L "$plan" ] || return 0
+  rev="$(ns_plan_revision "$plan")" || return 0
+  last="$(ns_plan_record_lines "$record" |
+    awk -F '\t' '$1 == "approved" { last = $2 "\t" ($3 == "" ? "unknown" : $3) } END { if (last != "") print last }')"
+  [ -n "$last" ] || return 0
+  who="${last%%	*}"
+  approved="${last#*	}"
+  if [ "$approved" = "$rev" ]; then
+    printf 'current\t%s\t%s\t%s\n' "$who" "$approved" "$rev"
+  else
+    printf 'stale\t%s\t%s\t%s\n' "$who" "$approved" "$rev"
+  fi
+}
+
 # ns_plan_record_add <workspace> <key> <action> <name> [<extra>...] — append one attributed line
 # to the plan's record, creating it under its heading. Each extra is one ` · <field>` already
 # written, such as `run export-csv-3f9a1c`.

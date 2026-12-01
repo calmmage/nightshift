@@ -78,7 +78,9 @@ function Invoke-NSRunPhase {
     $script:PhaseOut = @($out | ForEach-Object { [string]$_ })
     foreach ($line in $out) {
         $text = [string]$line
-        if ($text -cmatch '^(warn|refuse|explain|repair) ' -or ($Name -eq 'worktree' -and $text -cmatch '^ok worktree ')) {
+        # An approval that still names the plan is said too, so the runner sees which revision starts.
+        if ($text -cmatch '^(warn|refuse|explain|repair) ' -or ($Name -eq 'worktree' -and $text -cmatch '^ok worktree ') -or
+            ($Name -eq 'preflight' -and $text -cmatch '^ok approval ')) {
             [Console]::Out.Write($text + "`n")
         }
     }

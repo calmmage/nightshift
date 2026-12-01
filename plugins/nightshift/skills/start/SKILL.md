@@ -89,6 +89,11 @@ the plans in `$NS/staging/plans/`, `$NS/staging/work-orders.md` and `$NS/staging
 Read them (a file that is not there holds nothing), show what they hold in one short list, plans
 first by name with their open items, and ask which to work now.
 
+An `approval` verdict names a staged plan whose record holds an approval; show it beside that plan.
+`warn approval` means the plan changed after it was approved: tell the runner both revisions and the
+read-only review its `repair` line gives, and wait for their yes before starting that plan. Never
+record an approval yourself. A plan with no `approval` line has none on record and starts as before.
+
 **A plan is cut whole.** A plan file is a complete punch list: its contract, gates, plan notes and
 items. The plan's title line, `# Punch List — <name>`, names the shift, and Archive files it under
 that name.

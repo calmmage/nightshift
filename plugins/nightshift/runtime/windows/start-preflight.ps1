@@ -914,6 +914,36 @@ if ($open -eq 0) {
     }
 }
 
+# A staged plan whose record holds an approval says whether that approval still names the plan as
+# it stands: every plan Start is about to offer, or the one plan a named run was cut from. The
+# record gates nothing, so a changed plan is a warn, and a plan nobody approved prints no line.
+$approvalKey = ''
+if (-not [string]::IsNullOrEmpty($env:NIGHTSHIFT_RUN) -and [IO.File]::Exists($punch) -and -not (Test-NSReparsePoint $punch)) {
+    $approvalKey = Get-NSReceiptSlug (Get-NSShiftName $punch)
+}
+if ($plans -gt 0 -and ($approvalKey.Length -gt 0 -or $open -eq 0)) {
+    foreach ($row in (Get-NSPlanList $ns)) {
+        $cells = ([string]$row).Split([char]9)
+        $planKey = $cells[0]
+        $planName = $cells[1]
+        if (-not [string]::IsNullOrEmpty($env:NIGHTSHIFT_RUN) -and $planKey -cne $approvalKey) { continue }
+        # A key is printed unquoted in the review command below, so only a file named by its own
+        # slug is read here. Any other name is not one ns plan-record could have written a record for.
+        if ((Get-NSReceiptSlug $planKey) -cne $planKey) { continue }
+        $approval = Get-NSPlanApproval $ns $planKey
+        if ($null -eq $approval) { continue }
+        if ($approval.State -ceq 'current') {
+            Write-Ok "approval ${planName}: approved by $($approval.Name) at revision $($approval.Revision), the revision it is at now"
+        }
+        else {
+            Write-Warn "approval ${planName}: the latest approval, by $($approval.Name), is for revision $($approval.Approved) and the plan is now at revision $($approval.Revision)"
+            # The command names the plan by its key, a slug checked above: a title is the owner's
+            # Markdown and is never pasted into a command line. ns.ps1 takes the same -- flags.
+            Write-Repair "review the plan as it stands before it starts: read $(Get-NSLayoutName $ns 'plans')/$planKey.md, and print its revision and record with ns plan-record --plan $planKey (that writes nothing). Approving this revision, or starting the plan as it stands, is the runner's call"
+        }
+    }
+}
+
 # Whether an unattended revival could happen at all, said before the night rather than discovered
 # after it. Cursor records no permission mode, so inheriting leaves nothing to restore.
 $recoveryScope = ''

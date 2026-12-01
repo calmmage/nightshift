@@ -887,6 +887,37 @@ if [ "$OPEN" -eq 0 ]; then
   fi
 fi
 
+# A staged plan whose record holds an approval says whether that approval still names the plan as
+# it stands: every plan Start is about to offer, or the one plan a named run was cut from. The
+# record gates nothing, so a changed plan is a warn, and a plan nobody approved prints no line.
+APPROVAL_KEY=""
+if [ -n "${NIGHTSHIFT_RUN:-}" ] && [ -f "$PUNCH" ] && [ ! -L "$PUNCH" ]; then
+  APPROVAL_KEY="$(ns_receipt_slug "$(ns_shift_name "$PUNCH")")"
+fi
+if [ "$PLANS" -gt 0 ] && { [ -n "$APPROVAL_KEY" ] || [ "$OPEN" -eq 0 ]; }; then
+  while IFS="$(printf '\t')" read -r plan_key plan_name _; do
+    [ -n "$plan_key" ] || continue
+    [ -z "${NIGHTSHIFT_RUN:-}" ] || [ "$plan_key" = "$APPROVAL_KEY" ] || continue
+    # A key is printed unquoted in the review command below, so only a file named by its own slug
+    # is read here. Any other name is not one ns plan-record could have written a record for.
+    [ "$(ns_receipt_slug "$plan_key")" = "$plan_key" ] || continue
+    IFS="$(printf '\t')" read -r a_state a_who a_rev a_now <<APPROVAL
+$(ns_plan_approval "$NS" "$plan_key")
+APPROVAL
+    case "$a_state" in
+      current) ok "approval $plan_name: approved by $a_who at revision $a_now, the revision it is at now" ;;
+      stale)
+        warn "approval $plan_name: the latest approval, by $a_who, is for revision $a_rev and the plan is now at revision $a_now"
+        # The command names the plan by its key, a slug checked above: a title is the owner's
+        # Markdown and is never pasted into a command line.
+        repair "review the plan as it stands before it starts: read $(ns_layout_name "$NS" plans)/$plan_key.md, and print its revision and record with ns plan-record --plan $plan_key (that writes nothing). Approving this revision, or starting the plan as it stands, is the runner's call"
+        ;;
+    esac
+  done <<PLANS
+$(ns_plan_list "$NS")
+PLANS
+fi
+
 # Whether an unattended revival could happen at all, said before the night rather than discovered
 # after it. Inheriting means reproducing the scope the session was started under, and a host that
 # names none leaves nothing to inherit — so the owner hears now that recovery will refuse, and how

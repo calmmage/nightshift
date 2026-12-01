@@ -8,7 +8,9 @@
 # or a new one made from the remote's default branch. Without it the run gets a branch of its own.
 # Git refuses a branch another worktree holds.
 #
-# A started run is written to the plan's record with the runner's Git user name.
+# A started run is written to the plan's record with the runner's Git user name. When that record
+# holds an approval, the preflight's `approval` verdict says whether it names the revision being
+# started; a plan changed since is a `warn` with how to review it, and the run is still placed.
 #
 # --settings selects a member's settings file, settings/<NAME>.json, for this run alone: its values
 # are laid over the team's rules.json, beneath the run's own rules file, and reach every helper the
@@ -111,6 +113,8 @@ phase() {
   PHASE_OUT="$out"
   printf '%s\n' "$out" | grep -E '^(warn|refuse|explain|repair) ' || :
   [ "$1" != worktree ] || printf '%s\n' "$out" | grep -E '^ok worktree ' || :
+  # An approval that still names the plan is said too, so the runner sees which revision starts.
+  [ "$1" != preflight ] || printf '%s\n' "$out" | grep -E '^ok approval ' || :
   return "$rc"
 }
 

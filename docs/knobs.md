@@ -501,6 +501,13 @@ A plan is approved the way any change is, in Git: the proposer commits and pushe
 reviews it and merges it or asks for changes. `ns plan-record` keeps who proposed, approved, started
 and reviewed each revision; it gates nothing.
 
+Start reads that record before a plan runs. A plan still at the revision of its latest approval
+prints `ok approval <plan>: approved by <name> at revision <revision>`. A plan edited since prints
+`warn approval`, naming the approved revision and the current one, with a `repair` line that says
+which file to read and gives `ns plan-record --plan <key>`, which prints the revision and the record
+and writes nothing. The plan still starts: the warning is there so the runner decides knowing it. A
+plan with no approval on record prints no `approval` line.
+
 Changing `root` never moves or hides what is already filed: an older history under the previous
 root stays exactly where it is, and stays readable. Filing copies the receipts and leaves the live
 ones in place, so a shift still in progress keeps the receipts its own progress checks read.

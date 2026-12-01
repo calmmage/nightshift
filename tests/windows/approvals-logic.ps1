@@ -88,13 +88,21 @@ try {
     $alice = Invoke-Record $w @('-Action', 'approved', '-By', 'Alice')
     Expect-True ($alice.ExitCode -eq 0 -and $alice.Text -ceq "ok record approved by Alice at revision $revision") "team: approve: $($alice.Text)"
     $plan = Join-Path $w '.nightshift/staging/plans/export-csv.md'
+    $approval = Get-NSPlanApproval (Join-Path $w '.nightshift') 'export-csv'
+    Expect-True ($null -ne $approval -and $approval.State -ceq 'current' -and $approval.Name -ceq 'Alice') 'team: an unchanged plan reads as approved at its revision'
+    Expect-True ($null -eq (Get-NSPlanApproval (Join-Path $w '.nightshift') 'no-such-plan')) 'team: a plan with no record has no approval to compare'
     Write-Text $plan ([IO.File]::ReadAllText($plan).Replace('- `true`', '- `make test`'))
     $newRevision = Get-NSPlanRevision $plan
+    $approval = Get-NSPlanApproval (Join-Path $w '.nightshift') 'export-csv'
+    Expect-True ($null -ne $approval -and $approval.State -ceq 'stale' -and $approval.Approved -ceq $revision -and $approval.Revision -ceq $newRevision) 'team: a plan changed after its approval reads as stale'
     $status = Invoke-Record $w @()
     $expected = @("revision $newRevision", "record proposed by Bob at $revision", "record approved by Alice at $revision")
     Expect-True (($status.Lines -join '|') -ceq ($expected -join '|')) "team: status: $($status.Text)"
     $started = Invoke-Start $w @()
     Expect-True ($started.ExitCode -eq 0 -and ($started.Lines -ccontains 'ok record started by Carol')) "team: start: $($started.Text)"
+    # The start says the approval is for an older revision, names the read-only review, and still starts.
+    Expect-True ($started.Lines -ccontains "warn approval Export CSV: the latest approval, by Alice, is for revision $revision and the plan is now at revision $newRevision") "team: stale approval: $($started.Text)"
+    Expect-True (@($started.Lines | Where-Object { $_ -clike 'repair review the plan as it stands*ns plan-record --plan export-csv (that writes nothing)*' }).Count -eq 1) "team: review repair: $($started.Text)"
 }
 finally {
     Set-Location ([IO.Path]::GetTempPath())

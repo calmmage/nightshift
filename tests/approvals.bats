@@ -102,6 +102,110 @@ record approved by Alice at $rev" ] || { echo "$output"; return 1; }
   tail -n 1 "$w/.nightshift/staging/records/export-csv.md" | grep -q "^- started · Carol · .* · revision $new · run "
 }
 
+# preflight <workspace> — the Start preflight as Start runs it before any run is named.
+preflight() {
+  (cd "$1" && env -u NIGHTSHIFT_RUN -u CLAUDE_CODE_SESSION_ID CLAUDE_PROJECT_DIR="$1" \
+    bash "$RUNTIME/start-preflight.sh" --project "$1" --host claude --dry-run)
+}
+
+approval_lines() { printf '%s\n' "$1" | grep -E '^(ok|warn|explain) approval ' || true; }
+
+@test "an approval that still names the plan is said where Start offers plans and where one starts" {
+  w="$(runs_site approval-current)"
+  record "$w" --action approved --by Alice >/dev/null
+  rev="$(lib ns_plan_revision "$(plan_file "$w")")"
+  before="$(find "$w/.nightshift" -type f -exec cksum {} + | sort)"
+  run preflight "$w"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  # Only the plan with an approval on record gets a line; Dark mode has none.
+  [ "$(approval_lines "$output")" = "ok approval Export CSV: approved by Alice at revision $rev, the revision it is at now" ] ||
+    { echo "$output"; return 1; }
+  [ "$(find "$w/.nightshift" -type f -exec cksum {} + | sort)" = "$before" ]
+  run start_run "$w" "Export CSV"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(approval_lines "$output")" = "ok approval Export CSV: approved by Alice at revision $rev, the revision it is at now" ] ||
+    { echo "$output"; return 1; }
+}
+
+@test "a plan edited after its approval is a warning with a read-only review, and still starts" {
+  w="$(runs_site approval-stale)"
+  record "$w" --action approved --by Alice >/dev/null
+  rev="$(lib ns_plan_revision "$(plan_file "$w")")"
+  printf '\n- [ ] **2. Add a header row.**\n  - Verify: true\n  - Commit: `feat: header`\n' >>"$(plan_file "$w")"
+  new="$(lib ns_plan_revision "$(plan_file "$w")")"
+  [ "$new" != "$rev" ]
+  run preflight "$w"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "warn approval Export CSV: the latest approval, by Alice, is for revision $rev and the plan is now at revision $new" ||
+    { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -q '^explain approval The plan changed after its latest recorded approval'
+  printf '%s\n' "$output" | grep -qxF "repair review the plan as it stands before it starts: read .nightshift/staging/plans/export-csv.md, and print its revision and record with ns plan-record --plan export-csv (that writes nothing). Approving this revision, or starting the plan as it stands, is the runner's call"
+  # The review it names changes nothing and shows both revisions.
+  before="$(find "$w/.nightshift" -type f -exec cksum {} + | sort)"
+  run bash "$RUNTIME/plan-record.sh" --project "$w" --plan export-csv
+  [ "$status" -eq 0 ]
+  [ "$output" = "revision $new
+record approved by Alice at $rev" ] || { echo "$output"; return 1; }
+  [ "$(find "$w/.nightshift" -type f -exec cksum {} + | sort)" = "$before" ]
+  # Nothing gates the start: the run is placed and recorded from the revision the plan is at.
+  run start_run "$w" "Export CSV"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qxF "warn approval Export CSV: the latest approval, by Alice, is for revision $rev and the plan is now at revision $new"
+  printf '%s\n' "$output" | grep -qx 'ok record started by tester'
+  tail -n 1 "$w/.nightshift/staging/records/export-csv.md" | grep -q "^- started · tester · .* · revision $new · run "
+}
+
+@test "a plan title never reaches the review command: it is named by its key" {
+  w="$(runs_site approval-title)"
+  printf '# Punch List — Ship "v2" $(touch pwned); `id`\n\n## Contract\n\n- Work in the run.\n\n## Gates\n\n## Items\n\n- [ ] **1. Ship.**\n  - Verify: true\n  - Commit: `feat: ship`\n' \
+    >"$w/.nightshift/staging/plans/ship-v2-touch-pwned-id.md"
+  bash "$RUNTIME/plan-record.sh" --project "$w" --plan 'Ship "v2" $(touch pwned); `id`' --action approved --by Alice >/dev/null
+  printf '\n- [ ] **2. More.**\n  - Verify: true\n  - Commit: `feat: more`\n' >>"$w/.nightshift/staging/plans/ship-v2-touch-pwned-id.md"
+  run preflight "$w"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  repair="$(printf '%s\n' "$output" | grep '^repair review the plan as it stands')"
+  [[ "$repair" == *'ns plan-record --plan ship-v2-touch-pwned-id (that writes nothing)'* ]] || { echo "$repair"; return 1; }
+  [[ "$repair" != *'$('* ]] || false
+  [[ "$repair" != *'"'* ]] || false
+  [[ "$repair" != *'`'* ]] || false
+  # A staged file not named by its own slug is never printed into a command, whatever sits beside it.
+  odd='Odd $(touch pwned) name'
+  cp "$(plan_file "$w")" "$w/.nightshift/staging/plans/$odd.md"
+  printf '# Record
+
+- approved · Mallory · 2026-11-01 09:00 (UTC+04:00) · revision aaaaaaaaaaaa.bbbbbbbbbbbb.cccccccccccc
+' \
+    >"$w/.nightshift/staging/records/$odd.md"
+  run preflight "$w"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [[ "$output" != *Mallory* ]] || false
+  [[ "$output" != *'touch pwned) name'* ]] || false
+  [ ! -e "$w/pwned" ]
+}
+
+@test "a plan with no approval on record starts as before, and so does a workspace that keeps no records" {
+  w="$(runs_site approval-none)"
+  record "$w" --action proposed --by Bob >/dev/null
+  run preflight "$w"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qx 'ok staged orders=0 drafts=0 plans=2'
+  [ -z "$(approval_lines "$output")" ] || { echo "$output"; return 1; }
+  run start_run "$w" "Export CSV"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -z "$(approval_lines "$output")" ] || { echo "$output"; return 1; }
+  printf '%s\n' "$output" | grep -qx 'ok record started by tester'
+  # A workspace that keeps one shift keeps plans and no plan records: the reader has nothing to say.
+  p="$(new_project approval-legacy)"
+  rm -f "$p/.nightshift/.shift-armed"
+  printf '2\n' >"$p/.nightshift/state-version"
+  mkdir -p "$p/.nightshift/staging/plans"
+  cp "$(plan_file "$w" | sed 's/export-csv/dark-mode/')" "$p/.nightshift/staging/plans/dark-mode.md"
+  [ -z "$(lib ns_plan_approval "$p/.nightshift" dark-mode)" ]
+  run preflight "$p"
+  printf '%s\n' "$output" | grep -q '^ok staged orders=0 drafts=0 plans=1$' || { echo "$output"; return 1; }
+  [ -z "$(approval_lines "$output")" ] || { echo "$output"; return 1; }
+}
+
 @test "native Windows writes and reads the same record and starts the same plan" {
   command -v pwsh >/dev/null || skip 'pwsh is not installed'
   w="$(shared_site windows)"
