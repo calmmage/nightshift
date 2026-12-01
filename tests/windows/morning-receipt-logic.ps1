@@ -460,6 +460,21 @@ try {
     Expect-True $doneRun.StdoutText.Contains("- Outcome: unverified $dash 2 of 2 items done, no check verified the change`n" +
         "- Act first: read what was verified, under [How it ended](#how-it-ended)`n") `
         "ticks no check verified are unverified and point at the verification facts ($($doneRun.StdoutText))"
+    # A verified record that names no command is not a check the page can cite.
+    $bareFinding = Add-Finding -Project $doneProject -Json (New-FindingJson -Id 'F-bare' -Digest ('b' * 64) `
+            -Status 'fixed' -Ladder 'verified-after-change' -Fix 'fix: wire it' -VerificationLocator 'npm test' -Source '')
+    Expect-Equal 0 $bareFinding.ExitCode "the verified finding with no source is written ($($bareFinding.StderrText))"
+    $doneRun = Invoke-Script -Path $receiptHelper -Arguments @('-Project', $doneProject, '-View', 'owner')
+    Expect-True $doneRun.StdoutText.Contains("- Outcome: unverified $dash 2 of 2 items done, no check verified the change`n") `
+        "a verified record that names no command does not make the shift complete ($($doneRun.StdoutText))"
+    if ((Test-Path -LiteralPath $bashReceipt -PathType Leaf) -and $null -ne $bashCommand) {
+        $bareBash = Invoke-ProcessBytes -FileName $bashCommand.Source `
+            -Arguments @($bashReceipt, '--project', $doneProject, '--view', 'owner') `
+            -EnvOverrides @{ LANG = 'C.UTF-8'; LC_ALL = 'C.UTF-8'; MSYS_NO_PATHCONV = '1'; MSYS2_ARG_CONV_EXCL = '*' }
+        $bareOutcome = { param($text) (($text -split "`n") | Where-Object { $_.StartsWith('- Outcome: ') -or $_.StartsWith('- Act first: ') }) -join '|' }
+        Expect-Equal (& $bareOutcome $bareBash.StdoutText) (& $bareOutcome $doneRun.StdoutText) `
+            'both renderers count a check only when the ledger names its command'
+    }
     $doneFinding = Add-Finding -Project $doneProject -Json (New-FindingJson -Id 'F-done' -Digest ('e' * 64) `
             -Status 'fixed' -Ladder 'verified-after-change' -Fix 'fix: wire it' -VerificationLocator 'npm test')
     Expect-Equal 0 $doneFinding.ExitCode "the verified finding is written ($($doneFinding.StderrText))"

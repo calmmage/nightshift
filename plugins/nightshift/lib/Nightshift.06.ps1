@@ -2148,7 +2148,16 @@ function Get-NSReceiptOverviewLines {
                 if ($evidence -eq 0) { $evidenceRow = $row }
                 $evidence++
             }
-            $checks = @($Context['verified'] | Where-Object { -not [string]::IsNullOrEmpty($_) }).Count
+            # A check counts when the ledger names the command that ran, as the POSIX page counts
+            # it: a record that names only its source class does not make the shift complete.
+            $named = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            foreach ($record in @($Context['records'])) {
+                if ($script:NSEvidenceLifecycleDomains -ccontains (Get-NSRecordText $record 'domain')) { continue }
+                if ((Get-NSRecordText $record 'ladder') -cne $script:NSReceiptVerifiedLadder) { continue }
+                $source = Get-NSRecordText $record 'source'
+                if ($source.Length -gt 0) { $null = $named.Add($source) }
+            }
+            $checks = $named.Count
             if ($evidence -gt 0) {
                 $lines.Add("- Outcome: unverified $dash $doneOf, $evidence with evidence problems")
             }

@@ -848,6 +848,13 @@ ${RECEIPTS_LINE}accepted
   [[ "$output" == *'- Verified: none'* ]] || false
   [ "$(overview "$output")" = '- Outcome: unverified — 2 of 2 items done, no check verified the change
 - Act first: read what was verified, under [How it ended](#how-it-ended)' ] || { overview "$output"; return 1; }
+  # A verified record that names no command is not a check the page can cite.
+  printf '{"schemaVersion":1,"id":"t2","domain":"tests","severity":"low","confidence":"high","impact":"local","status":"fixed","ladder":"verified-after-change","locator":"x","source":"","sourceClass":"test","host":"local"}\n' \
+    >"$ns/evidence/findings.jsonl"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output" | sed -n 1p)" = '- Outcome: unverified — 2 of 2 items done, no check verified the change' ] || { overview "$output"; return 1; }
+  rm "$ns/evidence/findings.jsonl"
   # A view without that section names nothing, and still does not claim a clean finish.
   run bash "$RECEIPT" --project "$p" --view reviewer
   [ "$status" -eq 0 ]
