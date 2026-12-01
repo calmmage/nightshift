@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # status.sh — read-only shift status for the native Status skill.
 #
-#   status.sh --project DIR [--run NAME]
+#   status.sh --project DIR [--run NAME] [--json]
 #
 # In a workspace that keeps runs, every run gets one line (state, open item, deadline), then the facts
 # of the run named with --run, by NIGHTSHIFT_RUN, or the only one. With several runs and none named,
 # the run lines are the report.
 # Prints a compact glanceable summary: punch-list progress, evidence counts, resolved policy,
 # preflight gaps, and liveness vs checkpoint vs stall as separate lines. Never writes.
+# With --json the report is one JSON object on one line for a script to read: which run, how many
+# items are done, open and stopped, and what recovery knows. It is derived from the same readers as
+# the text, a fact nothing recorded is null, and docs/commands.md lists every field.
 #
 # Exit: 0 report printed · 1 usage
 set -u
@@ -19,6 +22,7 @@ _here="${BASH_SOURCE[0]%/*}"
 
 PROJECT="${CLAUDE_PROJECT_DIR:-${CODEX_PROJECT_DIR:-$PWD}}"
 RUN_NAME=""
+JSON=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --project)
@@ -30,6 +34,10 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { printf 'status: --run needs a value\n' >&2; exit 1; }
       RUN_NAME="$2"
       shift 2
+      ;;
+    --json)
+      JSON=1
+      shift
       ;;
     -h | --help)
       awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0"
@@ -52,8 +60,11 @@ NS="$WORKSPACE/.nightshift"
 # The run this report is about, before any file of one run is resolved.
 RUNS=""
 RUN_CHOSEN=1
+# How the run was chosen, for the JSON report: a workspace that keeps one shift has nothing to choose.
+RUN_FROM=workspace
 if [ -d "$NS" ] && ns_layout_per_run "$NS" punch-list; then
   RUNS="$(ns_layout_runs "$NS")"
+  if [ -n "$RUN_NAME" ]; then RUN_FROM=flag; elif [ -n "${NIGHTSHIFT_RUN-}" ]; then RUN_FROM=environment; else RUN_FROM=only; fi
   ns_run_choose "$NS" "$RUN_NAME"
   case "$?" in
     1) printf 'status: %s\n' "$NS_RUN_ERR" >&2; exit 1 ;;
@@ -78,7 +89,120 @@ emit() { printf '%s\n' "$1"; }
 # A fact whose value is empty is still a fact: `none` is an answer, a blank line is not.
 fact() { printf '%s %s\n' "$1" "${2:-none}"; }
 
+# jstr <text> — a JSON string, or null for a fact nothing recorded: an empty value is never "".
+jstr() { if [ -n "$1" ]; then ns_json_string "$1"; else printf 'null'; fi; }
+# jnum <digits> — a JSON number, or null when the value is not a whole number.
+jnum() { case "$1" in '' | *[!0-9]*) printf 'null' ;; *) printf '%s' "$((10#$1))" ;; esac; }
+
+# watchman_state — whether anything is watching the shift, as WATCHMAN_STATE, with WPID and
+# WATCHMAN_REMOVED when the file names a process. An armed shift with work left and no live watchman
+# is not revived after a crash or a usage limit; only watchMinutes 0 means that on purpose.
+watchman_state() {
+  WPID=""
+  WATCHMAN_REMOVED=""
+  WATCHMAN_STATE=none
+  if [ -L "$WATCHMAN_FILE" ]; then
+    WATCHMAN_STATE="not a usable file"
+  elif [ -f "$WATCHMAN_FILE" ]; then
+    WPID="$(sed -n 1p "$WATCHMAN_FILE" 2>/dev/null | tr -d '[:space:]')"
+    case "$WPID" in
+      '' | *[!0-9]*) ;;
+      *)
+        if kill -0 "$WPID" 2>/dev/null; then
+          WATCHMAN_REMOVED="$(ns_watchman_removed_sentence "$NS" "$WATCHMAN_FILE" "$WPID" 2>/dev/null || true)"
+          if [ -n "$WATCHMAN_REMOVED" ]; then
+            WATCHMAN_STATE="running from a removed install (pid $WPID)"
+          else
+            WATCHMAN_STATE="alive (pid $WPID)"
+          fi
+        else
+          WATCHMAN_STATE="stale (pid $WPID)"
+        fi
+        ;;
+    esac
+  fi
+}
+
+# json_runs — every run of a workspace that keeps runs: its name, state and open items.
+json_runs() {
+  local r p sep=""
+  printf ',"runs":['
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    NIGHTSHIFT_RUN="$r" ns_layout_set p "$NS" punch-list
+    printf '%s{"name":%s,"state":%s,"open":%s,"openItem":%s}' "$sep" "$(ns_json_string "$r")" \
+      "$(ns_json_string "$(NIGHTSHIFT_RUN="$r" ns_status_run_state "$NS")")" \
+      "$(jnum "$(ns_open_boxes "$p" 2>/dev/null)")" "$(jstr "$(ns_status_open_title "$p")")"
+    sep=,
+  done <<RUNS
+$RUNS
+RUNS
+  printf ']'
+}
+
+# json_recovery — what a revival would go on: the last sign of life, the stall count, a stop-work
+# marker, the watchman and its last reason, the lease and the deadline. `stale` is a value here,
+# never a missing one: a pulse or a watchman that was recorded and is no longer live.
+json_recovery() {
+  local kind=none epoch checkpoint
+  watchman_state
+  case "$WATCHMAN_STATE" in
+    alive*) kind=alive ;;
+    stale*) kind=stale ;;
+    running*) kind=removed-install ;;
+    not*) kind=unusable ;;
+  esac
+  checkpoint="$(ns_status_last_checkpoint "$WORKSPACE")"
+  [ "$checkpoint" != none ] || checkpoint=""
+  printf ',"recovery":{"liveness":"%s","lastActivityEpoch":%s,"lastCheckpoint":%s,"stallAttempts":%s,"watchMinutes":%s' \
+    "$(ns_status_liveness "$NS" "$WATCH")" "$(jnum "$(ns_status_last_activity "$NS")")" \
+    "$(jstr "$checkpoint")" "$(jnum "$(ns_status_stall_attempts "$NS")")" "$(jnum "$WATCH")"
+  if [ -f "$STOP_FILE" ]; then printf ',"stop":{"reason":%s}' "$(jstr "$STOP_REASON")"; else printf ',"stop":null'; fi
+  printf ',"watchReason":%s,"watchman":{"state":"%s","pid":%s},"lease":"%s"' \
+    "$(jstr "$([ -f "$WATCH_REASON" ] && ns_reason_code "$NS" 2>/dev/null)")" "$kind" "$(jnum "$WPID")" \
+    "$(ns_lease_valid "$NS" >/dev/null 2>&1 && printf held || printf absent)"
+  epoch="$(ns_status_deadline_epoch "$NS" 2>/dev/null)"
+  if [ -n "$epoch" ]; then
+    printf ',"deadline":{"epoch":%s,"state":"%s"}}' "$(jnum "$epoch")" \
+      "$([ "$(ns_status_deadline_remaining "$NS" 2>/dev/null)" = passed ] && printf passed || printf remaining)"
+  else
+    printf ',"deadline":null}'
+  fi
+}
+
+# json_report <missing|runs|run> — the report as one JSON object on one line. `missing`: no
+# .nightshift here. `runs`: several runs and none named, so the runs are the report. `run`: the facts
+# of the chosen run. A section that does not apply is null, so a reader never has to guess.
+json_report() {
+  local name=""
+  printf '{"schemaVersion":1,"generatedEpoch":%s,"workspace":%s' "$(jnum "$(date +%s 2>/dev/null)")" "$(ns_json_string "$WORKSPACE")"
+  if [ "$1" = missing ]; then
+    printf ',"nightshift":"missing","stateVersion":null,"runs":[],"run":null,"items":null,"openItem":null,"recovery":null}\n'
+    return 0
+  fi
+  printf ',"nightshift":"present","stateVersion":%s' "$(jnum "$(ns_state_version "$WORKSPACE" 2>/dev/null)")"
+  json_runs
+  if [ "$1" = runs ]; then
+    printf ',"run":null,"items":null,"openItem":null,"recovery":null}\n'
+    return 0
+  fi
+  # A workspace that keeps one shift has no run name: null.
+  [ "$RUN_FROM" = workspace ] || name="${NIGHTSHIFT_RUN-}"
+  printf ',"run":{"name":%s,"selectedBy":"%s","state":%s,"armed":%s}' "$(jstr "$name")" "$RUN_FROM" \
+    "$(ns_json_string "$(ns_status_run_state "$NS")")" "$([ "$ARMED" -eq 1 ] && printf true || printf false)"
+  if [ -f "$PUNCH" ]; then
+    printf ',"items":{"total":%s,"completed":%s,"open":%s,"stopped":%s}' \
+      "$((${OPEN:-0} + ${TICKED:-0} + ${STOPPED:-0}))" "${TICKED:-0}" "${OPEN:-0}" "${STOPPED:-0}"
+  else
+    printf ',"items":null'
+  fi
+  printf ',"openItem":%s' "$(jstr "$(ns_status_open_title "$PUNCH")")"
+  json_recovery
+  printf '}\n'
+}
+
 if [ ! -d "$NS" ]; then
+  [ "$JSON" -eq 0 ] || { json_report missing; exit 0; }
   emit "Nightshift Status"
   emit "Nightshift: missing at $WORKSPACE"
   exit 0
@@ -97,6 +221,7 @@ EOF
 
 # Several runs and none named: the runs are the report.
 if [ "$RUN_CHOSEN" -eq 0 ]; then
+  [ "$JSON" -eq 0 ] || { json_report runs; exit 0; }
   emit "Nightshift Status"
   emit "Workspace:   $WORKSPACE"
   emit "Runs:        $(printf '%s\n' "$RUNS" | grep -c .)"
@@ -117,12 +242,13 @@ WATCH="$(rule "$WORKSPACE" watchMinutes "${NIGHTSHIFT_WATCH:-}")"
 case "$WATCH" in '' | *[!0-9]*) WATCH=0 ;; esac
 
 STOP_REASON="$(ns_status_stop_reason "$NS" 2>/dev/null)"
+STOPPED=0
+[ -f "$PUNCH" ] && STOPPED="$(ns_stopped_boxes "$PUNCH")"
+[ "$JSON" -eq 0 ] || { json_report run; exit 0; }
 
 emit "Nightshift Status"
 emit "Workspace:   $WORKSPACE"
 emit "Shift:       $([ "$ARMED" -eq 1 ] && printf armed || printf 'not armed')"
-STOPPED=0
-[ -f "$PUNCH" ] && STOPPED="$(ns_stopped_boxes "$PUNCH")"
 if [ "${STOPPED:-0}" -gt 0 ]; then
   emit "Items:       open=$OPEN ticked=$TICKED stopped=$STOPPED"
 else
@@ -193,29 +319,7 @@ fi
 fact "session" "$([ -f "$SESSION_FILE" ] && printf 'bound' || printf 'none')"
 fact "lease" "$(ns_lease_valid "$NS" >/dev/null 2>&1 && printf 'held' || printf 'absent or unowned')"
 
-# Whether anything is watching the shift. An armed shift with work left and no live watchman is
-# not revived after a crash or a usage limit; only watchMinutes 0 means that on purpose.
-WATCHMAN_STATE=none
-if [ -L "$WATCHMAN_FILE" ]; then
-  WATCHMAN_STATE="not a usable file"
-elif [ -f "$WATCHMAN_FILE" ]; then
-  WPID="$(sed -n 1p "$WATCHMAN_FILE" 2>/dev/null | tr -d '[:space:]')"
-  case "$WPID" in
-    '' | *[!0-9]*) ;;
-    *)
-      if kill -0 "$WPID" 2>/dev/null; then
-        WATCHMAN_REMOVED="$(ns_watchman_removed_sentence "$NS" "$WATCHMAN_FILE" "$WPID" 2>/dev/null || true)"
-        if [ -n "$WATCHMAN_REMOVED" ]; then
-          WATCHMAN_STATE="running from a removed install (pid $WPID)"
-        else
-          WATCHMAN_STATE="alive (pid $WPID)"
-        fi
-      else
-        WATCHMAN_STATE="stale (pid $WPID)"
-      fi
-      ;;
-  esac
-fi
+watchman_state
 # A reason is the last thing a watchman recorded; once that watchman is gone it describes the past.
 REASON_NOTE=""
 case "$WATCHMAN_STATE" in alive*) ;; *) REASON_NOTE="; the watchman that recorded it is not running" ;; esac

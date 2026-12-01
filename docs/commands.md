@@ -59,6 +59,7 @@ In a terminal outside the agent, set `NIGHTSHIFT_HOST` to the host that installe
 | `ns plan-record --plan <name> [--action proposed\|approved\|reviewed] [--by <name>]` | Prints who proposed, approved, started and reviewed a plan, and at which revision; with `--action`, adds one line under your name at the plan's current revision. The record gates nothing. |
 | `ns start-run --plan <name> --host <host> [--background] [--settings <name>] [--branch <name>]` | Starts a waiting plan as a run of its own, in its own folder and git worktree. With `--background`, a headless worker and the run's watchman work it while your conversation stays free. With `--settings <name>`, the run reads your settings file of that name in `.nightshift/settings/` over the team's rules, for that run alone. `--branch` names the branch the run works on: your current one, an existing work branch, or a new one from the remote's default branch. Running it again finishes a run that stopped part way and never starts a second worker. |
 | `ns start-preflight` | Prints the checks Start runs before it arms. |
+| `ns status [--run <name>] [--json]` | Prints the shift's facts and writes nothing. With `--json`, prints them as [one JSON object](#status-as-json) for a script to read. |
 | `ns shift-estimate --items 5` | Estimates time and tokens per item from your past receipts, with a suggested deadline and budget. Needs at least three readings. |
 | `ns check-items` | Names drafted items with a missing `Verify:` or `Commit:`, an `Evidence:` that names nothing, or a `Budget:` that does not parse. Refuses nothing. |
 | `ns link-workspace --host-root <path> --workspace <path>` | Points a task folder at the workspace that already holds `.nightshift/`. |
@@ -72,6 +73,42 @@ command lists the run names without stopping any. A manual stop-work marker take
 agent's next stop attempt. Layout 3 uses `.nightshift/runs/<run>/STOP`, and older layouts use
 `.nightshift/STOP`. Write it in the workspace that owns the run state. When a stopped shift left
 an expired deadline, run Reset before Start to clear it.
+
+### Status as JSON
+
+`ns status --json` prints one JSON object on one line and writes nothing, so a script, a dashboard
+or a cron job can poll a shift without reading prose. It needs no `jq` and no `python3`, and reads
+the same files as the text report. `--run <name>` selects a run exactly as it does for the text; an
+unknown run name exits 1 with the same message and no JSON.
+
+```sh
+ns status --json | jq '{run: .run.name, state: .run.state, done: .items.completed, of: .items.total}'
+```
+
+| Field | Value |
+| --- | --- |
+| `schemaVersion` | `1`. Rises only when a field is removed or changes meaning; new fields may appear without it. |
+| `generatedEpoch` | When the report was made, in epoch seconds. Compare it with the other epochs to judge their age. |
+| `workspace` | The folder that holds `.nightshift/`. |
+| `nightshift` | `present`, or `missing` when the folder has no `.nightshift/`; every field below is then `null` or empty. |
+| `stateVersion` | The workspace layout version, or `null`. |
+| `runs` | In a workspace that keeps runs, one entry per run: `name`, `state`, `open` (open items) and `openItem`. Otherwise `[]`. |
+| `run` | The run the report is about: `name` (`null` in a workspace that keeps one shift), `selectedBy` (`flag`, `environment`, `only`, or `workspace`), `state` (`armed`, `not armed`, `stopped`, `ended`) and `armed`. `null` when there are several runs and none is named; `runs` is then the report. |
+| `items` | `total`, `completed`, `open` and `stopped` (closed at the budget without being done). `null` when there is no punch list. |
+| `openItem` | The title of the first open item, or `null` when nothing is open. |
+| `recovery.liveness` | `fresh`, `stale` (a pulse was recorded and is older than the watch window) or `absent` (none recorded). |
+| `recovery.lastActivityEpoch` | The last pulse, or `null`. |
+| `recovery.lastCheckpoint` | The last checkpoint id, or `null`. |
+| `recovery.stallAttempts` | How many stop attempts found no progress. |
+| `recovery.watchMinutes` | The watch interval in force; `0` means no watchman by choice. |
+| `recovery.stop` | `null`, or `{"reason": ...}` when a stop-work order is present; the reason is `null` when the order gives none. |
+| `recovery.watchReason` | The code the watchman last recorded, or `null`. |
+| `recovery.watchman` | `state` is `alive`, `stale` (its recorded process is gone), `none`, `unusable` or `removed-install`; `pid` is the recorded process or `null`. |
+| `recovery.lease` | `held` or `absent`. |
+| `recovery.deadline` | `null` for a finite list, or `epoch` and `state` (`remaining` or `passed`). |
+
+A fact nothing recorded is `null`, never an empty string or a missing key. A fact that was recorded
+and is no longer live is the word `stale`.
 
 When a shift is not where you expect, run `/nightshift:doctor`, then follow
 [Troubleshooting](troubleshooting.md#troubleshooting). Doctor reports; it never repairs.

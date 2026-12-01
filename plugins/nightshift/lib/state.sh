@@ -3403,14 +3403,21 @@ ns_status_run_summary() {
   printf '%s, open item %s, deadline %s' "$state" "${title:-none}" "${deadline:-none (finite list)}"
 }
 
-# ns_status_deadline_remaining <ns> — `<n>h<m>m remaining`, `passed`, or nothing when there is no
-# deadline. The clock is read once, here, rather than in the skill.
-ns_status_deadline_remaining() {
+# ns_status_deadline_epoch <ns> — the deadline as epoch seconds, or nothing when there is none.
+ns_status_deadline_epoch() {
   local ns_file
   ns_layout_set ns_file "$1" deadline
   [ -f "$ns_file" ] && [ ! -L "$ns_file" ] || return 0
   IFS= read -r ns_epoch <"$ns_file" 2>/dev/null || return 0
   case "$ns_epoch" in '' | *[!0-9]*) return 0 ;; esac
+  printf '%s' "$ns_epoch"
+}
+
+# ns_status_deadline_remaining <ns> — `<n>h<m>m remaining`, `passed`, or nothing when there is no
+# deadline. The clock is read once, here, rather than in the skill.
+ns_status_deadline_remaining() {
+  ns_epoch="$(ns_status_deadline_epoch "$1")"
+  [ -n "$ns_epoch" ] || return 0
   ns_now="$(date +%s 2>/dev/null)" || return 0
   if [ "$ns_epoch" -le "$ns_now" ]; then
     printf 'passed'

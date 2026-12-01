@@ -536,3 +536,130 @@ LOG
   out="$(env -u NIGHTSHIFT_RUN -u CLAUDE_CODE_SESSION_ID pwsh -NoProfile -NonInteractive -File "$PS_STATUS" -Project "$p" -Run a)"
   [ "$(fact_from "$out" helper)" = "$h, item ab12, ended, branch shift/x-helper-ab12" ]
 }
+
+# json <project> [args] — the JSON report, with no run named by the environment.
+json() {
+  local p="$1"
+  shift
+  env -u NIGHTSHIFT_RUN -u CLAUDE_CODE_SESSION_ID bash "$STATUS" --project "$p" --json "$@"
+}
+
+@test "status --json is one JSON object with the counts, and changes nothing it reads" {
+  p="$(new_project status-json)"
+  printf '## Items\n\n- [x] **1. done.**\n\n- [-] **2. closed at its budget.**\n\n- [ ] **3. the "live" one, a\\b.**\n\n- [ ] **4. next.**\n' \
+    >"$p/.nightshift/punch-list.md"
+  before="$(find "$p/.nightshift" -type f -exec cksum {} + | sort)"
+  text="$(bash "$STATUS" --project "$p")"
+  out="$(json "$p")"
+  [ "$(find "$p/.nightshift" -type f -exec cksum {} + | sort)" = "$before" ]
+  [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" = 1 ]
+  [ "$(printf '%s' "$out" | jq -r '.schemaVersion, .nightshift, .workspace')" = "1
+present
+$(cd -P "$p" && pwd)" ] || { echo "$out"; return 1; }
+  [ "$(printf '%s' "$out" | jq -c '.items')" = '{"total":4,"completed":1,"open":2,"stopped":1}' ]
+  [ "$(printf '%s' "$out" | jq -r '.openItem')" = '3. the "live" one, a\b.' ]
+  # A workspace that keeps one shift has no run name and no run list; nothing recorded is null.
+  [ "$(printf '%s' "$out" | jq -c '.run, .runs')" = '{"name":null,"selectedBy":"workspace","state":"armed","armed":true}
+[]' ] || { echo "$out"; return 1; }
+  [ "$(printf '%s' "$out" | jq -c '.recovery | [.liveness, .lastActivityEpoch, .lastCheckpoint, .stop, .watchReason, .watchman, .lease, .deadline]')" = \
+    '["absent",null,null,null,null,{"state":"none","pid":null},"absent",null]' ] || { echo "$out"; return 1; }
+  [ "$(printf '%s' "$out" | jq -r '.generatedEpoch | type')" = number ]
+  # The text report is the one it was: the flag adds a mode and changes no line of the other.
+  [ "$(bash "$STATUS" --project "$p")" = "$text" ]
+  printf '%s\n' "$text" | grep -qx 'Items:       open=2 ticked=1 stopped=1'
+}
+
+@test "status --json says stopped, stale and passed in words, never as a blank" {
+  p="$(new_project status-json-stopped)"
+  printf '## Items\n\n- [x] **1. done.**\n\n- [ ] **2. open\twith a tab.**\n' >"$p/.nightshift/punch-list.md"
+  printf 'owner said "stop" for the night\n' >"$p/.nightshift/STOP"
+  printf '99999\n' >"$p/.nightshift/.watchman"
+  printf '1735689600 test-session\n' >"$p/.nightshift/.shift-pulse"
+  printf '1\n2\n' >"$p/.nightshift/.stall"
+  printf 'usage-limit\n' >"$p/.nightshift/.watch-reason"
+  deadline="$(($(date +%s) - 60))"
+  printf '%s\n' "$deadline" >"$p/.nightshift/deadline"
+  out="$(json "$p")"
+  [ "$(printf '%s' "$out" | jq -r '.run.state')" = stopped ] || { echo "$out"; return 1; }
+  [ "$(printf '%s' "$out" | jq -c '.items')" = '{"total":2,"completed":1,"open":1,"stopped":0}' ]
+  [ "$(printf '%s' "$out" | jq -r '.openItem')" = "$(printf '2. open\twith a tab.')" ]
+  [ "$(printf '%s' "$out" | jq -c '.recovery | del(.watchMinutes, .lastCheckpoint, .lease)')" = \
+    "{\"liveness\":\"stale\",\"lastActivityEpoch\":1735689600,\"stallAttempts\":2,\"stop\":{\"reason\":\"owner said \\\"stop\\\" for the night\"},\"watchReason\":\"usage-limit\",\"watchman\":{\"state\":\"stale\",\"pid\":99999},\"deadline\":{\"epoch\":$deadline,\"state\":\"passed\"}}" ] ||
+    { printf '%s' "$out" | jq -c .recovery; return 1; }
+  # A stop-work order that gives no reason is still an order: the reason is null.
+  : >"$p/.nightshift/STOP"
+  printf '%s\n' "$(($(date +%s) + 7200))" >"$p/.nightshift/deadline"
+  out="$(json "$p")"
+  [ "$(printf '%s' "$out" | jq -c '.recovery.stop, .recovery.deadline.state')" = '{"reason":null}
+"remaining"' ]
+  # A live watchman is alive, with the process it recorded.
+  printf '%s\n' "$$" >"$p/.nightshift/.watchman"
+  [ "$(json "$p" | jq -c '.recovery.watchman')" = "{\"state\":\"alive\",\"pid\":$$}" ]
+}
+
+@test "status --json lists every run, and reports the one that is named or ended" {
+  p="$(two_runs status-json-runs)"
+  : >"$p/.nightshift/runs/a/STOP"
+  : >"$p/.nightshift/runs/b/run/.ended"
+  before="$(find "$p/.nightshift" -type f -exec cksum {} + | sort)"
+  # Several runs and none named: the runs are the report, and the sections of one run are null.
+  out="$(json "$p")"
+  [ "$(printf '%s' "$out" | jq -c '.runs')" = \
+    '[{"name":"a","state":"stopped","open":1,"openItem":"1. a first."},{"name":"b","state":"ended","open":1,"openItem":"1. b first."}]' ] ||
+    { echo "$out"; return 1; }
+  [ "$(printf '%s' "$out" | jq -c '[.run, .items, .openItem, .recovery]')" = '[null,null,null,null]' ]
+  # Named by the flag, then by the environment.
+  out="$(json "$p" --run b)"
+  [ "$(printf '%s' "$out" | jq -c '.run')" = '{"name":"b","selectedBy":"flag","state":"ended","armed":true}' ] || { echo "$out"; return 1; }
+  [ "$(printf '%s' "$out" | jq -c '.items, .openItem, (.runs | length)')" = '{"total":1,"completed":0,"open":1,"stopped":0}
+"1. b first."
+2' ]
+  out="$(env -u CLAUDE_CODE_SESSION_ID NIGHTSHIFT_RUN=a bash "$STATUS" --project "$p" --json)"
+  [ "$(printf '%s' "$out" | jq -c '.run, .recovery.stop')" = '{"name":"a","selectedBy":"environment","state":"stopped","armed":true}
+{"reason":null}' ] || { echo "$out"; return 1; }
+  # A name that is no run refuses as the text report does, with no JSON on stdout.
+  run --separate-stderr env -u NIGHTSHIFT_RUN -u CLAUDE_CODE_SESSION_ID bash "$STATUS" --project "$p" --json --run c
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+  [[ "$stderr" == *'no run named c; runs: a b'* ]] || false
+  # Read five ways, the workspace is byte for byte what it was.
+  [ "$(find "$p/.nightshift" -type f -exec cksum {} + | sort)" = "$before" ]
+  # The only run of a workspace needs no name.
+  rm -rf "$p/.nightshift/runs/b"
+  [ "$(json "$p" | jq -c '.run | [.name, .selectedBy]')" = '["a","only"]' ]
+}
+
+@test "status --json says a folder has no workspace, and needs neither jq nor python3" {
+  d="$BATS_TEST_TMPDIR/status-json-empty"
+  mkdir -p "$d"
+  out="$(json "$d")"
+  [ "$(printf '%s' "$out" | jq -c 'del(.generatedEpoch, .workspace)')" = \
+    '{"schemaVersion":1,"nightshift":"missing","stateVersion":null,"runs":[],"run":null,"items":null,"openItem":null,"recovery":null}' ] ||
+    { echo "$out"; return 1; }
+  p="$(new_project status-json-no-parser)"
+  printf '## Items\n\n- [ ] **1. open.**\n' >"$p/.nightshift/punch-list.md"
+  bin="$(build_toolset_bin status-json-bin bash sh sed tr sort grep cut awk cat mktemp uname date git wc head tail dirname basename rm mkdir ls find cksum env ps id)"
+  out="$(env -i PATH="$bin" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" bash "$STATUS" --project "$p" --json)"
+  [ "$(printf '%s' "$out" | jq -c '.items')" = '{"total":1,"completed":0,"open":1,"stopped":0}' ] || { echo "$out"; return 1; }
+}
+
+@test "the JSON string writer escapes every control character and keeps UTF-8 as it stands" {
+  s="$(printf 'q"b\\s\tt\nn\rr\001\037 \xc3\xa9 \xe2\x80\x94')"
+  out="$(bash -c '. "$1"; ns_json_string "$2"' _ "$ROOT/plugins/nightshift/lib/lib.sh" "$s")"
+  [ "$out" = "$(printf '"q\\"b\\\\s\\tt\\nn\\rr\\u0001\\u001f \xc3\xa9 \xe2\x80\x94"')" ] || { echo "$out"; return 1; }
+  [ "$(printf '%s' "$out" | jq -r .)" = "$s" ]
+  [ "$(bash -c '. "$1"; ns_json_string ""' _ "$ROOT/plugins/nightshift/lib/lib.sh")" = '""' ]
+}
+
+@test "native Windows status -Json is the POSIX report, field for field" {
+  ps_ready
+  p="$(two_runs ps-status-json)"
+  : >"$p/.nightshift/runs/a/STOP"
+  printf '%s\n' "$(($(date +%s) + 7200))" >"$p/.nightshift/runs/b/run/deadline"
+  for args in "" a b; do
+    json "$p" ${args:+--run "$args"} | jq -S 'del(.generatedEpoch)' >"$p/posix.json"
+    env -u NIGHTSHIFT_RUN -u CLAUDE_CODE_SESSION_ID pwsh -NoProfile -NonInteractive -File "$PS_STATUS" -Project "$p" -Json ${args:+-Run "$args"} |
+      jq -S 'del(.generatedEpoch)' >"$p/windows.json"
+    diff -u "$p/posix.json" "$p/windows.json"
+  done
+}

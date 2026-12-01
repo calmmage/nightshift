@@ -524,13 +524,21 @@ function Get-NSStatusTransitions {
     return $out.ToArray()
 }
 
+# Get-NSStatusDeadlineEpoch <state-dir> - the deadline as epoch seconds, or $null when there is none.
+function Get-NSStatusDeadlineEpoch {
+    param([Parameter(Mandatory = $true)][string]$NightshiftDir)
+    $lines = @(Get-NSStatusFileLines (Get-NSLayoutPath $NightshiftDir 'deadline'))
+    if ($lines.Count -eq 0) { return $null }
+    $epoch = 0
+    if (-not [long]::TryParse($lines[0].Trim(), [ref]$epoch)) { return $null }
+    return $epoch
+}
+
 # The clock is read once, here, rather than in the skill.
 function Get-NSStatusDeadlineRemaining {
     param([Parameter(Mandatory = $true)][string]$NightshiftDir)
-    $lines = @(Get-NSStatusFileLines (Get-NSLayoutPath $NightshiftDir 'deadline'))
-    if ($lines.Count -eq 0) { return '' }
-    $epoch = 0
-    if (-not [long]::TryParse($lines[0].Trim(), [ref]$epoch)) { return '' }
+    $epoch = Get-NSStatusDeadlineEpoch $NightshiftDir
+    if ($null -eq $epoch) { return '' }
     $now = Get-NSUnixTime
     if ($epoch -le $now) { return 'passed' }
     $left = $epoch - $now
@@ -566,10 +574,39 @@ function Get-NSStatusRunSummary {
     finally { $env:NIGHTSHIFT_RUN = $saved }
 }
 
+# Get-NSStatusWatchman <state-dir> - whether anything is watching the shift: State as the text report
+# words it, with the Pid the file names and its Path. An armed shift with work left and no live
+# watchman is not revived after a crash or a usage limit; only watchMinutes 0 means that on purpose.
+function Get-NSStatusWatchman {
+    param([Parameter(Mandatory = $true)][string]$NightshiftDir)
+    $path = Get-NSLayoutPath $NightshiftDir 'watchman'
+    $state = 'none'
+    $pidText = ''
+    if (Test-NSReparsePoint $path) {
+        $state = 'not a usable file'
+    }
+    elseif (Test-Path -LiteralPath $path -PathType Leaf) {
+        $owner = Read-NSWatchmanPidFile $path
+        $pidText = [string]$owner.Pid
+        if ($pidText -match '^[0-9]+$') {
+            if ((Test-NSRecordedProcess $pidText $owner.Start) -eq 'Alive') {
+                $removed = Get-NSWatchmanRemovedSentence $NightshiftDir $path $pidText 'windows'
+                if (-not [string]::IsNullOrEmpty($removed)) { $state = "running from a removed install (pid $pidText)" }
+                else { $state = "alive (pid $pidText)" }
+            }
+            else { $state = "stale (pid $pidText)" }
+        }
+    }
+    return [pscustomobject]@{ State = $state; Pid = $pidText; Path = $path }
+}
+
+# With -Json the report is one JSON object on one line, derived from the same readers as the text: a
+# fact nothing recorded is null, and docs/commands.md lists every field. Mirrors status.sh --json.
 function Write-NSStatusReport {
     param(
         [Parameter(Mandatory = $true)][string]$Workspace,
-        [AllowEmptyString()][string]$Run = ''
+        [AllowEmptyString()][string]$Run = '',
+        [switch]$Json
     )
 
     function Say { param([AllowEmptyString()][string]$Text) [Console]::Out.Write($Text + "`n") }
@@ -579,9 +616,26 @@ function Write-NSStatusReport {
         if ([string]::IsNullOrEmpty($Value)) { $Value = 'none' }
         Say ($Label + ' ' + $Value)
     }
+    # A JSON string, or null for a fact nothing recorded: an empty value is never "".
+    function JStr {
+        param([AllowEmptyString()][AllowNull()][string]$Text)
+        if ([string]::IsNullOrEmpty($Text)) { return 'null' }
+        return (ConvertTo-NSJsonStringLiteral $Text -Readable)
+    }
+    # A JSON number, or null when the value is not a whole number.
+    function JNum {
+        param([AllowEmptyString()][AllowNull()][string]$Text)
+        if ($Text -cmatch '^[0-9]+$') { return ([long]$Text).ToString([Globalization.CultureInfo]::InvariantCulture) }
+        return 'null'
+    }
 
     $ns = Join-Path $Workspace '.nightshift'
+    $jsonHead = '{"schemaVersion":1,"generatedEpoch":' + (JNum ([string](Get-NSUnixTime))) + ',"workspace":' + (ConvertTo-NSJsonStringLiteral $Workspace -Readable)
     if (-not (Test-Path -LiteralPath $ns -PathType Container)) {
+        if ($Json) {
+            Say ($jsonHead + ',"nightshift":"missing","stateVersion":null,"runs":[],"run":null,"items":null,"openItem":null,"recovery":null}')
+            return 0
+        }
         Say 'Nightshift Status'
         Say ('Nightshift: missing at ' + $Workspace)
         return 0
@@ -590,8 +644,11 @@ function Write-NSStatusReport {
     # the workspace has more than one, and the runs are the report when none is named.
     $runs = @()
     $runChosen = $true
+    # How the run was chosen, for the JSON report: a workspace that keeps one shift has nothing to choose.
+    $runFrom = 'workspace'
     if (Test-NSLayoutPerRun $ns 'punch-list') {
         $runs = Get-NSLayoutRuns $ns
+        $runFrom = $(if ($Run.Length -gt 0) { 'flag' } elseif (-not [string]::IsNullOrEmpty($env:NIGHTSHIFT_RUN)) { 'environment' } else { 'only' })
         $choice = Select-NSRunChoice $ns $Run
         if ($choice.Code -eq 1) { [Console]::Error.WriteLine('status: ' + $choice.Error); return 1 }
         if ($choice.Code -eq 2) { $runChosen = $false }
@@ -600,7 +657,34 @@ function Write-NSStatusReport {
         if ($runs.Count -le 1) { return }
         foreach ($name in $runs) { Fact ('run ' + $name) (Get-NSStatusRunSummary $ns $name) }
     }
+    # Every run of a workspace that keeps runs: its name, state and open items.
+    function Get-NSStatusJsonRuns {
+        $parts = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($name in $runs) {
+            $saved = $env:NIGHTSHIFT_RUN
+            $env:NIGHTSHIFT_RUN = $name
+            try {
+                $runPunch = Get-NSLayoutPath $ns 'punch-list'
+                $runOpen = 0
+                if (Test-NSPathEntry $runPunch) { $runOpen = [int](Get-NSBoxCounts $runPunch).Open }
+                $parts.Add('{"name":' + (ConvertTo-NSJsonStringLiteral $name -Readable) +
+                    ',"state":' + (ConvertTo-NSJsonStringLiteral (Get-NSStatusRunState $ns) -Readable) +
+                    ',"open":' + $runOpen + ',"openItem":' + (JStr (Get-NSStatusOpenTitle $runPunch)) + '}')
+            }
+            finally { $env:NIGHTSHIFT_RUN = $saved }
+        }
+        return (',"runs":[' + ($parts.ToArray() -join ',') + ']')
+    }
+    if ($Json) {
+        $jsonVersion = ''
+        try { $jsonVersion = [string](Get-NSStateVersion $Workspace) } catch { $jsonVersion = '' }
+        $jsonHead += ',"nightshift":"present","stateVersion":' + (JNum $jsonVersion) + (Get-NSStatusJsonRuns)
+    }
     if (-not $runChosen) {
+        if ($Json) {
+            Say ($jsonHead + ',"run":null,"items":null,"openItem":null,"recovery":null}')
+            return 0
+        }
         Say 'Nightshift Status'
         Say ('Workspace:   ' + $Workspace)
         Say ('Runs:        ' + $runs.Count)
@@ -624,6 +708,47 @@ function Write-NSStatusReport {
     $armed = Test-NSPathEntry (Get-NSLayoutPath $ns 'armed')
     $watch = 0
     try { $watch = [int](Get-NSRule $Workspace 'watchMinutes' '') } catch { $watch = 0 }
+
+    if ($Json) {
+        # A workspace that keeps one shift has no run name: null.
+        $runName = $(if ($runFrom -ceq 'workspace') { '' } else { [string]$env:NIGHTSHIFT_RUN })
+        $out = $jsonHead + ',"run":{"name":' + (JStr $runName) + ',"selectedBy":"' + $runFrom + '","state":' +
+            (ConvertTo-NSJsonStringLiteral (Get-NSStatusRunState $ns) -Readable) + ',"armed":' + $(if ($armed) { 'true' } else { 'false' }) + '}'
+        if (Test-NSPathEntry $punch) {
+            $out += ',"items":{"total":' + ($open + $ticked + $stopped) + ',"completed":' + $ticked + ',"open":' + $open + ',"stopped":' + $stopped + '}'
+        }
+        else { $out += ',"items":null' }
+        $out += ',"openItem":' + (JStr (Get-NSStatusOpenTitle $punch))
+        # What a revival would go on. `stale` is a value here, never a missing one: a pulse or a
+        # watchman that was recorded and is no longer live.
+        $watchman = Get-NSStatusWatchman $ns
+        $kind = 'none'
+        if ($watchman.State.StartsWith('alive', [StringComparison]::Ordinal)) { $kind = 'alive' }
+        elseif ($watchman.State.StartsWith('stale', [StringComparison]::Ordinal)) { $kind = 'stale' }
+        elseif ($watchman.State.StartsWith('running', [StringComparison]::Ordinal)) { $kind = 'removed-install' }
+        elseif ($watchman.State.StartsWith('not', [StringComparison]::Ordinal)) { $kind = 'unusable' }
+        $checkpoint = [string](Get-NSGateCheckpointToken $Workspace)
+        if ($checkpoint -ceq 'none') { $checkpoint = '' }
+        $out += ',"recovery":{"liveness":"' + (Get-NSStatusLiveness $Workspace $watch) + '","lastActivityEpoch":' + (JNum ([string](Get-NSStatusLastActivity $Workspace))) +
+            ',"lastCheckpoint":' + (JStr $checkpoint) + ',"stallAttempts":' + (JNum ([string](Get-NSStatusStallAttempts $Workspace))) + ',"watchMinutes":' + (JNum ([string]$watch))
+        if (Test-NSPathEntry (Get-NSLayoutPath $ns 'stop')) { $out += ',"stop":{"reason":' + (JStr (Get-NSStatusStopReason $ns)) + '}' }
+        else { $out += ',"stop":null' }
+        $reasonCode = ''
+        if (Test-NSPathEntry (Get-NSLayoutPath $ns 'watch-reason')) {
+            try { $reasonCode = [string](Get-NSReasonCode $ns) } catch { $reasonCode = '' }
+        }
+        $leaseState = 'absent'
+        try { if ($null -ne (Read-NSLease $ns)) { $leaseState = 'held' } } catch { $leaseState = 'absent' }
+        $out += ',"watchReason":' + (JStr $reasonCode) + ',"watchman":{"state":"' + $kind + '","pid":' + (JNum $watchman.Pid) + '},"lease":"' + $leaseState + '"'
+        $deadlineEpoch = Get-NSStatusDeadlineEpoch $ns
+        if ($null -ne $deadlineEpoch -and ([string]$deadlineEpoch) -cmatch '^[0-9]+$') {
+            $out += ',"deadline":{"epoch":' + (JNum ([string]$deadlineEpoch)) + ',"state":"' +
+                $(if ((Get-NSStatusDeadlineRemaining $ns) -ceq 'passed') { 'passed' } else { 'remaining' }) + '"}}'
+        }
+        else { $out += ',"deadline":null}' }
+        Say ($out + '}')
+        return 0
+    }
 
     Say 'Nightshift Status'
     Say ('Workspace:   ' + $Workspace)
@@ -707,24 +832,10 @@ function Write-NSStatusReport {
 
     # Whether anything is watching the shift. An armed shift with work left and no live watchman
     # is not revived after a crash or a usage limit; only watchMinutes 0 means that on purpose.
-    $watchmanPath = Get-NSLayoutPath $ns 'watchman'
-    $watchmanState = 'none'
-    if (Test-NSReparsePoint $watchmanPath) {
-        $watchmanState = 'not a usable file'
-    }
-    elseif (Test-Path -LiteralPath $watchmanPath -PathType Leaf) {
-        $watchmanOwner = Read-NSWatchmanPidFile $watchmanPath
-        $watchmanPid = $watchmanOwner.Pid
-        $watchmanStart = $watchmanOwner.Start
-        if ($watchmanPid -match '^[0-9]+$') {
-            if ((Test-NSRecordedProcess $watchmanPid $watchmanStart) -eq 'Alive') {
-                $removed = Get-NSWatchmanRemovedSentence $ns $watchmanPath $watchmanPid 'windows'
-                if (-not [string]::IsNullOrEmpty($removed)) { $watchmanState = "running from a removed install (pid $watchmanPid)" }
-                else { $watchmanState = "alive (pid $watchmanPid)" }
-            }
-            else { $watchmanState = "stale (pid $watchmanPid)" }
-        }
-    }
+    $watchman = Get-NSStatusWatchman $ns
+    $watchmanPath = $watchman.Path
+    $watchmanState = $watchman.State
+    $watchmanPid = $watchman.Pid
     # A reason is the last thing a watchman recorded; once that watchman is gone it describes the past.
     $reasonNote = $(if ($watchmanState.StartsWith('alive', [StringComparison]::Ordinal)) { '' } else { '; the watchman that recorded it is not running' })
     if (Test-NSPathEntry (Get-NSLayoutPath $ns 'watch-reason')) {

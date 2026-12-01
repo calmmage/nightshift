@@ -261,6 +261,30 @@ _ns_rules_row() {
   printf '%s' "${rest%%"$_NS_RULES_NL"*}"
 }
 
+# ns_json_string <text> — the text as one JSON string literal, with no tool beyond the shell. Escapes
+# what JSON requires: the quote, the backslash and every control character, the short form where JSON
+# has one and \u00XX otherwise. Every other byte passes as it stands, so UTF-8 text stays readable.
+# The same form ConvertTo-NSJsonStringLiteral -Readable writes.
+ns_json_string() {
+  local LC_ALL=C s="$1" out='"' c i=0
+  while [ "$i" -lt "${#s}" ]; do
+    c="${s:i:1}"
+    case "$c" in
+      '"') out="$out\\\"" ;;
+      \\) out="$out\\\\" ;;
+      $'\b') out="$out\\b" ;;
+      $'\t') out="$out\\t" ;;
+      $'\n') out="$out\\n" ;;
+      $'\f') out="$out\\f" ;;
+      $'\r') out="$out\\r" ;;
+      [$'\001'-$'\037']) out="$out$(printf '\\u%04x' "'$c")" ;;
+      *) out="$out$c" ;;
+    esac
+    i=$((i + 1))
+  done
+  printf '%s"' "$out"
+}
+
 # ns_json_text <compact-json> — a JSON string unquoted; any other scalar as-is.
 ns_json_text() {
   local s="$1" bin
