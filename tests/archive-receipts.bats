@@ -1758,7 +1758,7 @@ filed_morning() {
     [ "$(act_first_target "$filed")" = '#decisions-for-you' ] || { cat "$filed"; return 1; }
     section "$filed" 'Decisions for you' | grep -qF '2. Review parser. stopped at its hard budget'
     # What a file link would have opened no longer shows the item.
-    ! grep -qF 'Review parser' "${filed%/*}/../punch-list.md"
+    ! grep -qF 'Review parser' "${filed%/*}/../punch-list.md" || false
     [ ! -e "${filed%/*}/$name" ]
   done
 }
