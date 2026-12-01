@@ -370,6 +370,9 @@ try {
     Expect-True $owner.Contains("## Items`n`n- Quiet the lint rule $dash ticked`n- Rewrite the import map $dash open`n") `
         'every item has its line with its state'
     Expect-True $owner.Contains('- Policy record: accepted') 'an accepted policy is named at the top'
+    Expect-True $owner.Contains("- Policy record: accepted`n- Outcome: unfinished $dash 1 of 2 items done, 1 open`n" +
+        "- Act first: Ship the import map rewrite behind a flag $dash a decision waiting, under [Decisions for you](#decisions-for-you)`n`n## How it ended") `
+        'the overview names the outcome and the first decision, above every section'
     Expect-True $owner.Contains("- Shift: $shiftId") 'section 1 names the shift'
     Expect-True $owner.Contains('- Ending: unknown') 'an open punch list with no STOP is never reported as done'
     Expect-True $owner.Contains('- Items: 1 ticked, 1 open') 'section 1 counts ticked and open items'
@@ -427,6 +430,11 @@ try {
     Expect-Equal 'How it ended|What changed' (Get-SectionOrder $releaseRun.StdoutText) `
         'the release view renders the shift and the comparison'
     Expect-True (-not $releaseRun.StdoutText.Contains('| F-unchanged |')) 'the release view carries regressions only'
+    foreach ($hidden in @($reviewerRun, $releaseRun)) {
+        Expect-True $hidden.StdoutText.Contains("- Outcome: unfinished $dash 1 of 2 items done, 1 open`n`n## ") `
+            'a view without the decisions still states the outcome'
+        Expect-True (-not $hidden.StdoutText.Contains('Act first')) 'a view never puts first what it does not render'
+    }
 
     $artifactProject = Join-Path $root 'artifact'
     $artifactNs = New-ReceiptProject -Path $artifactProject -WorkMode 'artifact' `
@@ -439,6 +447,45 @@ try {
     Expect-True $artifactRun.StdoutText.Contains('- Receipts: 1') 'the artifact view counts receipts, never commits'
     foreach ($term in @('Commits:', 'commit', 'HEAD', 'git ', 'branch')) {
         Expect-True (-not $artifactRun.StdoutText.Contains($term)) "the artifact view names no repository term ($term)"
+    }
+    Expect-True $artifactRun.StdoutText.Contains("- Act first: Ship the import map rewrite behind a flag $dash a decision waiting, under [Decisions for you](#decisions-for-you)`n") `
+        'the artifact view names the first decision, with no Git command'
+
+    # Every item ticked: complete only when a check verified it, and the receipt of a ticked item
+    # with evidence problems is the link, under the name the item carries now.
+    $doneProject = Join-Path $root 'overview-done'
+    $doneNs = New-ReceiptProject -Path $doneProject -Parking '' `
+        -Items "- [x] **1. Add the parser.** <!-- id: a1b2 -->`n- [x] **2. Wire it in.** <!-- id: c3d4 -->`n"
+    $doneRun = Invoke-Script -Path $receiptHelper -Arguments @('-Project', $doneProject, '-View', 'owner')
+    Expect-True $doneRun.StdoutText.Contains("- Outcome: unverified $dash 2 of 2 items done, no check verified the change`n" +
+        "- Act first: read what was verified, under [How it ended](#how-it-ended)`n") `
+        "ticks no check verified are unverified and point at the verification facts ($($doneRun.StdoutText))"
+    $doneFinding = Add-Finding -Project $doneProject -Json (New-FindingJson -Id 'F-done' -Digest ('e' * 64) `
+            -Status 'fixed' -Ladder 'verified-after-change' -Fix 'fix: wire it' -VerificationLocator 'npm test')
+    Expect-Equal 0 $doneFinding.ExitCode "the verified finding is written ($($doneFinding.StderrText))"
+    $doneRun = Invoke-Script -Path $receiptHelper -Arguments @('-Project', $doneProject, '-View', 'owner')
+    Expect-True $doneRun.StdoutText.Contains("- Outcome: complete $dash 2 of 2 items done, verified by 1 check`n" +
+        "- Act first: nothing $dash no item, decision or snag is waiting`n") `
+        "a verified finished shift is complete and says nothing waits ($($doneRun.StdoutText))"
+    [IO.File]::WriteAllText((Join-Path $doneNs 'punch-list.md'),
+        "# Punch List`n`n## Items`n`n- [x] **1. Add the parser.** <!-- id: a1b2 -->`n- [x] **2. Wire it in.** <!-- id: c3d4 -->`n  - Evidence: the screen ``shot.png`` check: report`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $doneNs 'receipts/02-wire-it-in-c3d4.md'), "# 2. Wire it in.`n", $utf8)
+    $doneRun = Invoke-Script -Path $receiptHelper -Arguments @('-Project', $doneProject, '-View', 'owner')
+    Expect-True $doneRun.StdoutText.Contains("- Outcome: unverified $dash 2 of 2 items done, 1 with evidence problems`n" +
+        "- Act first: [2. Wire it in.](./02-wire-it-in-c3d4.md), under [Items](#items) $dash ticked with evidence problems") `
+        "a ticked item with evidence problems is unverified and links its receipt ($($doneRun.StdoutText))"
+    # An item stopped at its budget links its section, never a receipt that Archive renumbers.
+    [IO.File]::WriteAllText((Join-Path $doneNs 'punch-list.md'),
+        "# Punch List`n`n## Items`n`n- [x] **1. Add the parser.** <!-- id: a1b2 -->`n- [-] **2. Wire it in.** <!-- id: c3d4 -->`n  - Stopped: hard 45m reached at 47m`n", $utf8)
+    $doneRun = Invoke-Script -Path $receiptHelper -Arguments @('-Project', $doneProject, '-View', 'owner')
+    Expect-True $doneRun.StdoutText.Contains("- Outcome: unfinished $dash 1 of 2 items done, 1 stopped at their hard budget`n" +
+        "- Act first: [2. Wire it in.](#decisions-for-you) $dash stopped at its hard budget") `
+        "a stopped item leads and links its section ($($doneRun.StdoutText))"
+    if ((Test-Path -LiteralPath $bashReceipt -PathType Leaf) -and $null -ne $bashCommand) {
+        $doneBash = Invoke-ProcessBytes -FileName $bashCommand.Source `
+            -Arguments @($bashReceipt, '--project', $doneProject, '--view', 'owner') `
+            -EnvOverrides @{ LANG = 'C.UTF-8'; LC_ALL = 'C.UTF-8'; MSYS_NO_PATHCONV = '1'; MSYS2_ARG_CONV_EXCL = '*' }
+        Expect-NSRendererParity $doneRun $doneBash 'both renderers write the same overview for a stopped item'
     }
 
     # === 3. A zero-gate fast shift with no ledger ===

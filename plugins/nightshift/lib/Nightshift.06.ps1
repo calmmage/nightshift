@@ -1813,6 +1813,7 @@ function Get-NSReceiptReviewLines {
         $parent = Invoke-NSGitCommand $target @('rev-parse', '--verify', '--quiet', ($first + '^'))
         $range = $(if ($parent.ExitCode -eq 0) { $first + '^..' + $last } else { $last })
         $lines.Add('- Whole range: `git log --stat ' + $range + '`')
+        $Context['reviewRange'] = $range
     }
     return , $lines.ToArray()
 }
@@ -2080,6 +2081,133 @@ function Get-NSHandoffSections {
     return , $names.ToArray()
 }
 
+# Get-NSReceiptActTicked <context> <label> <id> - a ticked item, linked to its receipt and then to
+# the Items section, or to the section alone. Archive files a ticked item's receipt under the name
+# it has, so that link holds in the filed page; a receipt still under an earlier name is one it
+# renames first. An item that is open or stopped is never linked to its receipt here: that receipt
+# stays live and is renumbered as the items before it are filed. Mirrors _act_ticked.
+function Get-NSReceiptActTicked {
+    param($Context, [Parameter(Mandatory = $true)][string]$Label, [AllowEmptyString()][string]$Id = '')
+    $section = '[{0}](#items)' -f $Label
+    $workspace = [string]$Context['workspace']
+    $base = Get-NSReceiptBase $workspace $Label $Id
+    if ([string]::IsNullOrEmpty($base)) { return $section }
+    if ($Id.Length -gt 0 -and $base -cne (Get-NSReceiptWant $workspace $Label $Id)) { return $section }
+    $path = Join-Path (Get-NSReceiptsDir $workspace) ($base + '.md')
+    if ((Test-NSReparsePoint $path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $section }
+    return ('[{0}](./{1}.md), under [Items](#items)' -f $Label, $base)
+}
+
+# Get-NSReceiptOverviewLines <context> <shown> - the two lines under the page's own links, built
+# after the sections so they repeat what the page shows and measure nothing new. Outcome says how
+# the work stands: unfinished while an item is open or stopped, unverified when every item is
+# ticked and a ticked item has evidence problems or no check verified the change, complete when
+# every item is ticked and verified. Act first names the leading entry of the sections this page
+# rendered: an item stopped at its budget, a parked decision, a ticked item with evidence problems,
+# an open item, a snag, then ticks no check verified. An entry whose section this view does not
+# render is never named. With commits, a line about the work carries the range Review first
+# printed. Only a shift with nothing waiting anywhere says so. Mirrors _outcome and _act_first.
+function Get-NSReceiptOverviewLines {
+    param($Context, [AllowEmptyCollection()][string[]]$Shown = @())
+    $lines = New-Object Collections.Generic.List[string]
+    $dash = Get-NSEvidenceDash
+    $workspace = [string]$Context['workspace']
+    $punch = [string]$Context['punch']
+    $waiting = $false
+    $unchecked = $false
+    $evidence = 0
+    $evidenceRow = $null
+    $ticked = [int]$Context['ticked']
+    $open = [int]$Context['open']
+    $stopped = [int]$Context['stopped']
+    if ($Context.Contains('punchReadable') -and -not [bool]$Context['punchReadable']) {
+        $waiting = $true
+        $lines.Add("- Outcome: unknown $dash the punch list could not be read")
+    }
+    elseif (($ticked + $open + $stopped) -eq 0) {
+        $lines.Add("- Outcome: no items $dash the punch list holds none")
+    }
+    else {
+        $doneOf = '{0} of {1} done' -f $ticked, (Get-NSReceiptCount ($ticked + $open + $stopped) 'item')
+        if (($open + $stopped) -gt 0) {
+            $waiting = $true
+            if ($open -gt 0) { $doneOf += ", $open open" }
+            if ($stopped -gt 0) { $doneOf += ", $stopped stopped at their hard budget" }
+            $lines.Add("- Outcome: unfinished $dash $doneOf")
+        }
+        else {
+            # Every item is ticked: a tick whose evidence has problems is a claim, not a verified
+            # result. A check that could not run is a problem too: the Items section says so by name.
+            foreach ($row in (Get-NSItemRows $punch 'ticked')) {
+                $problems = 1
+                try {
+                    $problems = @(Get-NSEvidenceProblems $workspace $punch $row.Label | Where-Object { -not [string]::IsNullOrEmpty($_) }).Count
+                }
+                catch { $problems = 1 }
+                if ($problems -eq 0) { continue }
+                if ($evidence -eq 0) { $evidenceRow = $row }
+                $evidence++
+            }
+            $checks = @($Context['verified'] | Where-Object { -not [string]::IsNullOrEmpty($_) }).Count
+            if ($evidence -gt 0) {
+                $lines.Add("- Outcome: unverified $dash $doneOf, $evidence with evidence problems")
+            }
+            elseif ($checks -eq 0) {
+                $unchecked = $true
+                $lines.Add("- Outcome: unverified $dash $doneOf, no check verified the change")
+            }
+            else {
+                $lines.Add("- Outcome: complete $dash $doneOf, verified by $(Get-NSReceiptCount $checks 'check')")
+            }
+        }
+    }
+
+    $review = ''
+    $range = $(if ($Context.Contains('reviewRange')) { [string]$Context['reviewRange'] } else { '' })
+    if ($range.Length -gt 0) { $review = '. Review the shift''s commits with `git log --stat ' + $range + '`' }
+    $parked = Get-NSReceiptParkedEntries ([string]$Context['parking'])
+    $snags = Get-NSReceiptSnagEntries (Get-NSLayoutPath ([string]$Context['ns']) 'snag-log') ([string]$Context['shiftDay'])
+    if ($Shown -ccontains 'parked') {
+        $rows = Get-NSItemRows $punch 'stopped'
+        if ($rows.Count -gt 0) {
+            $lines.Add(('- Act first: [{0}](#decisions-for-you) {1} stopped at its hard budget{2}' -f $rows[0].Label, $dash, $review))
+            return , $lines.ToArray()
+        }
+        if ($parked.Count -gt 0) {
+            $lines.Add(('- Act first: {0} {1} a decision waiting, under [Decisions for you](#decisions-for-you)' -f ([string]$parked[0]['title']), $dash))
+            return , $lines.ToArray()
+        }
+    }
+    if (($Shown -ccontains 'items') -and $evidence -gt 0) {
+        $lines.Add(('- Act first: {0} {1} ticked with evidence problems{2}' -f (Get-NSReceiptActTicked $Context $evidenceRow.Label $evidenceRow.Id), $dash, $review))
+        return , $lines.ToArray()
+    }
+    if ($Shown -ccontains 'next') {
+        $rows = Get-NSItemRows $punch 'open'
+        if ($rows.Count -gt 0) {
+            $lines.Add(('- Act first: [{0}](#next-step) {1} still open{2}' -f $rows[0].Label, $dash, $review))
+            return , $lines.ToArray()
+        }
+    }
+    if ($Shown -ccontains 'snags') {
+        $snag = $snags | Where-Object { $_.Finding.Length -gt 0 } | Select-Object -First 1
+        if ($null -ne $snag) {
+            $lines.Add(('- Act first: {0} {1} not fixed, under [Found but not fixed](#found-but-not-fixed)' -f $snag.Finding, $dash))
+            return , $lines.ToArray()
+        }
+    }
+    if ($unchecked) {
+        if ($Shown -ccontains 'shift') {
+            $lines.Add('- Act first: read what was verified, under [How it ended](#how-it-ended)' + $review)
+        }
+        return , $lines.ToArray()
+    }
+    if (-not $waiting -and $evidence -eq 0 -and $parked.Count -eq 0 -and $snags.Count -eq 0) {
+        $lines.Add("- Act first: nothing $dash no item, decision or snag is waiting")
+    }
+    return , $lines.ToArray()
+}
+
 function Get-NSMorningReceipt {
     param(
         [Parameter(Mandatory = $true)][string]$Workspace,
@@ -2101,18 +2229,24 @@ function Get-NSMorningReceipt {
         }
     }
     # An owner list picks from the documented sections and orders them; an empty list keeps the
-    # built-in order for the view.
+    # built-in order for the view. The sections are rendered first and the overview is placed above
+    # them, so it can only name what this view rendered.
     $sections = Get-NSHandoffSections $Workspace
     if ($sections.Length -eq 0) { $sections = @($script:NSReceiptViewSections[$View]) }
+    $rendered = New-Object Collections.Generic.List[string]
+    $shown = New-Object Collections.Generic.List[string]
     foreach ($key in $sections) {
         if (-not $script:NSReceiptSectionTitle.Contains([string]$key)) { continue }
         $body = Get-NSReceiptSectionLines -Key ([string]$key) -Context $context
         if ($null -eq $body -or @($body).Count -eq 0) { continue }
-        $lines.Add('')
-        $lines.Add([string]$script:NSReceiptSectionTitle[[string]$key])
-        $lines.Add('')
-        foreach ($line in @($body)) { $lines.Add([string]$line) }
+        $shown.Add([string]$key)
+        $rendered.Add('')
+        $rendered.Add([string]$script:NSReceiptSectionTitle[[string]$key])
+        $rendered.Add('')
+        foreach ($line in @($body)) { $rendered.Add([string]$line) }
     }
+    foreach ($line in (Get-NSReceiptOverviewLines $context $shown.ToArray())) { $lines.Add([string]$line) }
+    $lines.AddRange($rendered)
     $text = ($lines -join "`n") + "`n"
     if (-not [string]::IsNullOrEmpty($Out)) {
         $directory = Split-Path -Parent $Out

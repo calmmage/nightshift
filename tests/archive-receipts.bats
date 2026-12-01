@@ -1719,3 +1719,66 @@ two_finished_runs() {
     [ "$(cd "$p/.nightshift/runs/b" && find . -type f -exec cksum {} + | sort)" = "$b_before" ]
   done
 }
+
+# act_first_target <page> — where the page's Act first line sends the reader: a file, relative to
+# the page, or a #section of the page itself.
+act_first_target() {
+  sed -n 's/^- Act first: \[[^]]*\](\([^)]*\)).*/\1/p' "$1" | head -n 1
+}
+
+# section <page> <heading> — the lines of one section of the page.
+section() { awk -v h="## $2" '$0 == h { on = 1; next } /^## / { on = 0 } on' "$1"; }
+
+# filed_morning <project> — the morning page the runtime writes for the project's ended shift,
+# filed. Echoes the filed page.
+filed_morning() {
+  local ns="$1/.nightshift" page=morning-2026-09-05-abc.md
+  printf '# Receipts\n' >"$ns/receipts/README.md"
+  closed "$1"
+  bash "$BATS_TEST_DIRNAME/../plugins/nightshift/runtime/morning-receipt.sh" --project "$1" --view owner \
+    --out "$ns/receipts/$page" >/dev/null || return 1
+  bash "$ARCHIVE_SH" --project "$1" --date 2026-09-05 --retire "$page" >/dev/null || return 1
+  printf '%s' "$ns/archive/2026-09-05/receipts/$page"
+}
+
+@test "the filed morning page's first action still shows a stopped item, whatever its receipt is named" {
+  # A ticked item is filed and the stopped one stays live: its receipt is renumbered, and the filed
+  # punch list keeps only the ticked item. The page links its own section, which shows the item.
+  for name in 02-review-parser-aa01.md aa01-review-parser.md; do
+    p="$(new_project "rot-overview-${name%%-*}")"
+    ns="$p/.nightshift"
+    mkdir -p "$ns/receipts"
+    printf 'Date: 2026-09-05\n\n## Items\n- [x] **1. Fix the resolver.** <!-- id: aa00 -->\n- [-] **2. Review parser.** <!-- id: aa01 -->\n  - Stopped: hard 45m reached at 47m\n' \
+      >"$ns/punch-list.md"
+    printf '# 1. Fix the resolver.\n' >"$ns/receipts/01-fix-the-resolver-aa00.md"
+    printf '# 2. Review parser.\n' >"$ns/receipts/$name"
+    filed="$(filed_morning "$p")"
+    [ -f "$filed" ]
+    grep -q '^- Outcome: unfinished — 1 of 2 items done, 1 stopped at their hard budget$' "$filed" || { cat "$filed"; return 1; }
+    [ "$(act_first_target "$filed")" = '#decisions-for-you' ] || { cat "$filed"; return 1; }
+    section "$filed" 'Decisions for you' | grep -qF '2. Review parser. stopped at its hard budget'
+    # What a file link would have opened no longer shows the item.
+    ! grep -qF 'Review parser' "${filed%/*}/../punch-list.md"
+    [ ! -e "${filed%/*}/$name" ]
+  done
+}
+
+@test "the filed morning page's first action still opens a ticked item's receipt" {
+  # Every item is ticked and one promised evidence that is not there. Its receipt is filed beside
+  # the page under the name it has, so the direct link is kept and opens that item.
+  p="$(new_project rot-overview-ticked)"
+  ns="$p/.nightshift"
+  mkdir -p "$ns/receipts"
+  printf 'Date: 2026-09-05\n\n## Items\n- [x] **1. Fix the resolver.** <!-- id: aa00 -->\n- [x] **2. Review parser.** <!-- id: aa01 -->\n  - Evidence: the screen `shot.png` check: report\n' \
+    >"$ns/punch-list.md"
+  printf '# 1. Fix the resolver.\n' >"$ns/receipts/01-fix-the-resolver-aa00.md"
+  printf '# 2. Review parser.\n' >"$ns/receipts/02-review-parser-aa01.md"
+  filed="$(filed_morning "$p")"
+  [ -f "$filed" ]
+  grep -q '^- Outcome: unverified — 2 of 2 items done, 1 with evidence problems$' "$filed" || { cat "$filed"; return 1; }
+  grep -q '^- Act first: \[2\. Review parser\.\](\./02-review-parser-aa01\.md), under \[Items\](#items) — ticked with evidence problems' "$filed" ||
+    { cat "$filed"; return 1; }
+  target="$(act_first_target "$filed")"
+  grep -qF '2. Review parser.' "${filed%/*}/$target" || { echo "the link opens nothing about the item: $target"; return 1; }
+  section "$filed" Items | grep -qF 'evidence: missing shot.png'
+}

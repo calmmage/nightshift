@@ -741,3 +741,142 @@ EOF
   printf '%s\n' "$output" | grep -qF 'morning-receipt: view must be owner, reviewer, release, or artifact'
   [ -z "$(find "$p/.nightshift" -name 'morning-*.md')" ]
 }
+
+# overview <page> — the lines between the policy record and the first section.
+overview() { printf '%s\n' "$1" | awk '/^## / { exit } /^- (Outcome|Act first): / { print }'; }
+
+@test "a stopped shift opens with what is unfinished and the first thing to act on, linked" {
+  p="$(verdict_project overview-open)"
+  ns="$p/.nightshift"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  # The page's own links still lead, and the overview sits right under them, above every section.
+  [[ "$output" == "# Morning receipt
+${RECEIPTS_LINE}accepted
+- Outcome: unfinished — 2 of 3 items done, 1 open
+- Act first: "* ]] || { printf '%s\n' "$output" | head -8; return 1; }
+  # A parked decision leads, with the section that carries its default and its rollback.
+  [ "$(overview "$output" | sed -n 2p)" = '- Act first: Ship the parser behind a flag because the CLI cannot complete anywhere but a POSIX shell today, and Windows users would see a broken command. — a decision waiting, under [Decisions for you](#decisions-for-you)' ] ||
+    { overview "$output"; return 1; }
+  [[ "$output" == *"
+## Decisions for you
+
+- Ship the parser behind a flag"* ]] || false
+
+  # With the decision answered, the open item leads: the section that lists it, and the read-only
+  # command Review first already gives for the shift's commits.
+  printf '# Parking Lot\n\n---\n\n' >"$ns/parking-lot.md"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  range="$(printf '%s\n' "$output" | sed -n 's/^- Whole range: `git log --stat \(.*\)`$/\1/p')"
+  [ -n "$range" ]
+  [ "$(overview "$output" | sed -n 2p)" = "- Act first: [3. Document the flags.](#next-step) — still open. Review the shift's commits with \`git log --stat $range\`" ] ||
+    { overview "$output"; return 1; }
+  [[ "$output" == *"
+## Next step
+
+- 3. Document the flags."* ]] || false
+  git -C "$p" log --stat "$range" >/dev/null
+
+  # An item stopped at its budget leads everything. It links its section of this page and not its
+  # receipt: that receipt stays live and is renumbered when the items before it are filed.
+  printf -- '- [-] **4. Rewrite the loader.** <!-- id: 0a0b -->\n  - Stopped: hard 45m reached at 47m\n' >>"$ns/punch-list.md"
+  printf '# 4. Rewrite the loader.\n' >"$ns/receipts/04-rewrite-the-loader-0a0b.md"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output")" = "- Outcome: unfinished — 2 of 4 items done, 1 open, 1 stopped at their hard budget
+- Act first: [4. Rewrite the loader.](#decisions-for-you) — stopped at its hard budget. Review the shift's commits with \`git log --stat $range\`" ] ||
+    { overview "$output"; return 1; }
+  # Every section below is what it was: the overview adds two lines and changes none.
+  [[ "$output" == *'- 4. Rewrite the loader. stopped at its hard budget without being done'* ]] || false
+}
+
+@test "a view never puts first what it does not render" {
+  p="$(verdict_project overview-views)"
+  # Release and reviewer readers get the count, and no decision, item or snag by name.
+  for view in release reviewer; do
+    run bash "$RECEIPT" --project "$p" --view "$view"
+    [ "$status" -eq 0 ]
+    [ "$(overview "$output")" = '- Outcome: unfinished — 2 of 3 items done, 1 open' ] || { overview "$output"; return 1; }
+    [[ "$output" != *'Act first'* ]] || false
+    [[ "$output" != *'Ship the parser behind a flag'* ]] || false
+  done
+  # An owner's own section list decides too: with Next step and no decisions, the open item leads,
+  # and with no Review first on the page there is no command to repeat.
+  jq '.handoff.sections = ["next", "usage"]' "$p/.nightshift/rules.json" >"$p/r.json"
+  mv "$p/r.json" "$p/.nightshift/rules.json"
+  run bash "$RECEIPT" --project "$p"
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output" | sed -n 2p)" = '- Act first: [3. Document the flags.](#next-step) — still open' ] ||
+    { overview "$output"; return 1; }
+  # A list that renders nothing actionable names nothing, and does not claim nothing is waiting.
+  jq '.handoff.sections = ["usage"]' "$p/.nightshift/rules.json" >"$p/r.json"
+  mv "$p/r.json" "$p/.nightshift/rules.json"
+  run bash "$RECEIPT" --project "$p"
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output")" = '- Outcome: unfinished — 2 of 3 items done, 1 open' ] || { overview "$output"; return 1; }
+  # The artifact view gives no Git command, as its Review first gives none.
+  jq 'del(.handoff.sections)' "$p/.nightshift/rules.json" >"$p/r.json"
+  mv "$p/r.json" "$p/.nightshift/rules.json"
+  printf '# Parking Lot\n\n---\n\n' >"$p/.nightshift/parking-lot.md"
+  run bash "$RECEIPT" --project "$p" --view artifact
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output" | sed -n 2p)" = '- Act first: [3. Document the flags.](#next-step) — still open' ] ||
+    { overview "$output"; return 1; }
+  [[ "$(overview "$output")" != *'git log'* ]] || false
+}
+
+@test "a finished shift says complete and that nothing waits, and ticks nothing verified say unverified" {
+  p="$(new_project overview-complete)"
+  ns="$p/.nightshift"
+  rm -f "$ns/.shift-armed"
+  mkdir -p "$ns/evidence"
+  printf '# Punch list\n\n## Items\n\n- [x] **1. Add the parser.** <!-- id: a1b2 -->\n- [x] **2. Wire it in.** <!-- id: c3d4 -->\n' >"$ns/punch-list.md"
+  printf '{"schemaVersion":1,"id":"t1","domain":"tests","severity":"low","confidence":"high","impact":"local","status":"fixed","ladder":"verified-after-change","locator":"x","source":"npm test","sourceClass":"test","host":"local"}\n' \
+    >"$ns/evidence/findings.jsonl"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'- Verified: npm test'* ]] || { printf '%s\n' "$output"; return 1; }
+  [ "$(overview "$output")" = '- Outcome: complete — 2 of 2 items done, verified by 1 check
+- Act first: nothing — no item, decision or snag is waiting' ] || { overview "$output"; return 1; }
+
+  # The same ticks with no check on record are a claim: unverified, and the page points at the
+  # verification facts it renders instead of saying nothing waits.
+  rm "$ns/evidence/findings.jsonl"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'- Verified: none'* ]] || false
+  [ "$(overview "$output")" = '- Outcome: unverified — 2 of 2 items done, no check verified the change
+- Act first: read what was verified, under [How it ended](#how-it-ended)' ] || { overview "$output"; return 1; }
+  # A view without that section names nothing, and still does not claim a clean finish.
+  run bash "$RECEIPT" --project "$p" --view reviewer
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output")" = '- Outcome: unverified — 2 of 2 items done, no check verified the change' ] || { overview "$output"; return 1; }
+
+  # A ticked item whose promised evidence is missing is unverified by name, and it is what to open.
+  printf '# Punch list\n\n## Items\n\n- [x] **1. Add the parser.** <!-- id: a1b2 -->\n- [x] **2. Wire it in.** <!-- id: c3d4 -->\n  - Evidence: the screen `shot.png` check: report\n' >"$ns/punch-list.md"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'evidence: missing shot.png'* ]] || false
+  [ "$(overview "$output")" = '- Outcome: unverified — 2 of 2 items done, 1 with evidence problems
+- Act first: [2. Wire it in.](#items) — ticked with evidence problems' ] || { overview "$output"; return 1; }
+  # With its receipt on file under the name the item carries, that receipt is the link.
+  mkdir -p "$ns/receipts"
+  printf '# 2. Wire it in.\n' >"$ns/receipts/02-wire-it-in-c3d4.md"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output" | sed -n 2p)" = '- Act first: [2. Wire it in.](./02-wire-it-in-c3d4.md), under [Items](#items) — ticked with evidence problems' ] ||
+    { overview "$output"; return 1; }
+  mv "$ns/receipts/02-wire-it-in-c3d4.md" "$ns/receipts/c3d4-wire-it-in.md"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output" | sed -n 2p)" = '- Act first: [2. Wire it in.](#items) — ticked with evidence problems' ] ||
+    { overview "$output"; return 1; }
+  rm -rf "$ns/receipts"
+
+  # A list with no items is neither complete nor unfinished.
+  printf '# Punch list\n\n## Items\n' >"$ns/punch-list.md"
+  run bash "$RECEIPT" --project "$p" --view owner
+  [ "$status" -eq 0 ]
+  [ "$(overview "$output" | sed -n 1p)" = '- Outcome: no items — the punch list holds none' ] || { overview "$output"; return 1; }
+}

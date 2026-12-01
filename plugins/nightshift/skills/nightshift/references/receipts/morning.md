@@ -27,6 +27,8 @@ never described as passed. Omit a section with nothing to report.
 Receipts:
 - [index] (./README.md)
 - Policy record: <accepted | absent — the shift wrote no policy | malformed — the policy file is present but unreadable or fails the schema>
+- Outcome: <unfinished — T of N items done, O open, S stopped at their hard budget | unverified — T of N items done, K with evidence problems | unverified — T of N items done, no check verified the change | complete — T of N items done, verified by C checks | no items — the punch list holds none | unknown — the punch list could not be read>
+- Act first: <the first of these the page shows, linked to its section: an item stopped at its hard budget, a parked decision, a ticked item with evidence problems, an open item, a snag; then "read what was verified, under [How it ended] (#how-it-ended)" when no check verified the ticks; "nothing — no item, decision or snag is waiting" when nothing waits anywhere; omit the line when what waits is in a section this view leaves out>
 
 ## How it ended
 

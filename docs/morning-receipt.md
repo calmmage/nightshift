@@ -19,8 +19,24 @@ renders it again on demand, and `/nightshift:archive` files it with the shift.
 
 The page opens with a `Receipts:` line linking the index, `[index](./README.md)`. Directly under
 that, a `Policy record:` line names `accepted`, `absent — the shift wrote no policy`, or
-`malformed — the policy file is present but unreadable or fails the schema`. Each section below
-carries its `handoff.sections` id in brackets.
+`malformed — the policy file is present but unreadable or fails the schema`.
+
+Two lines follow, so you can act on the page before you read it. `Outcome:` says how the work
+stands: `unfinished` while an item is open or stopped at its hard budget; `unverified` when every
+item is ticked and either a ticked item has evidence problems or no check verified the change;
+`complete` when every item is ticked and a check verified it. A punch list that holds no item reads
+`no items`, and one that could not be read reads `unknown`. `Act first:` names the one entry to open
+first, in the order the page puts them to you: an item stopped at its budget, a parked decision, a
+ticked item with evidence problems, an open item, a snag, and last a set of ticks no check verified.
+It links the section of this page that carries the entry, and a ticked item's own receipt when that
+file is under the name the item carries now, so the link still leads there once Archive has filed
+the page. When the shift made commits, a line about the work repeats the read-only
+`git log --stat <range>` command from Review first. The line names an entry only from a section the
+view renders: the reviewer and release views, or a `handoff.sections` list without that section, get
+the outcome and no name, and the artifact view gets no Git command. `Act first: nothing` appears
+only when no item, decision or snag is waiting anywhere.
+
+Each section below carries its `handoff.sections` id in brackets.
 
 1. **How it ended** (`shift`) — the shift id, host, and work target; when it started and ended, in your
    local time with its offset; how it ended (done, a stop-work order, quitting time, or a

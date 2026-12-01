@@ -764,6 +764,24 @@ $(_shift_log_lines listchanges)
 LINES
 }
 
+# _verified -> $TMPD/verified: the source of every check the ledger holds as verified after the
+# change, one per line. Read once, for the overview and for How it ended.
+_verified() {
+  local i=0
+  : >"$TMPD/verified"
+  while [ "$i" -lt "$NREC" ]; do
+    case "${R_DOMAIN[$i]}" in
+      baseline | checkpoint) ;;
+      *)
+        if [ "${R_LADDER[$i]}" = verified-after-change ] && [ -n "${R_SOURCE[$i]}" ]; then
+          printf '%s\n' "${R_SOURCE[$i]}" >>"$TMPD/verified"
+        fi
+        ;;
+    esac
+    i=$((i + 1))
+  done
+}
+
 _lines_shift() {
   local i mode ticked open stopped level chosen tooling target gates files
   SEC=""
@@ -828,19 +846,6 @@ _lines_shift() {
 $(LC_ALL=C sort "$TMPD/allow")
 EOF
   fi
-  : >"$TMPD/verified"
-  i=0
-  while [ "$i" -lt "$NREC" ]; do
-    case "${R_DOMAIN[$i]}" in
-      baseline | checkpoint) ;;
-      *)
-        if [ "${R_LADDER[$i]}" = verified-after-change ] && [ -n "${R_SOURCE[$i]}" ]; then
-          printf '%s\n' "${R_SOURCE[$i]}" >>"$TMPD/verified"
-        fi
-        ;;
-    esac
-    i=$((i + 1))
-  done
   _gate_commands
   _join_sorted "$TMPD/gates" "$SOURCE_SEP"
   gates="$JOINED"
@@ -1062,6 +1067,8 @@ EOF
 # snags, sessions, then lines and files. An item with commits is a row, and so is an item with no
 # commits whose evidence, parked decisions or snags are above zero. A commit outside every item's
 # span stands on its own line. The range command is left out only when the shift has no commits.
+REVIEW_RANGE=""
+
 _lines_review() {
   local mode target first="" last="" range lines files add del commits kind k1 k2 display n=0
   local fcount lcount ccount
@@ -1167,6 +1174,7 @@ EOF
       range="$last"
     fi
     sec_add "- Whole range: \`git log --stat $range\`"
+    REVIEW_RANGE="$range"
   fi
   [ -n "$SEC" ]
 }
@@ -1499,6 +1507,154 @@ EOF
   [ -n "$SEC" ]
 }
 
+# ---------------------------------------------------------------- overview
+#
+# Two lines under the page's own links, written after the sections so they repeat what the page
+# shows and measure nothing new: how the work stands, and the one thing to act on first.
+
+OVERVIEW=""
+over() { OVERVIEW="$OVERVIEW$1$NL"; }
+
+# _outcome -> one Outcome line, and O_WAITING=1 when an item is open or stopped. `unfinished`: work
+# is open or stopped at its budget. `unverified`: every item is ticked and a ticked item has
+# evidence problems, or no check verified the change. `complete`: every item ticked and verified.
+O_WAITING=0
+O_UNCHECKED=0
+O_EVIDENCE=0
+O_EVIDENCE_LABEL=""
+O_EVIDENCE_ID=""
+
+_outcome() {
+  local ticked=0 open=0 stopped=0 label id checks done_of problems
+  O_WAITING=0
+  O_UNCHECKED=0
+  O_EVIDENCE=0
+  if [ -f "$PUNCH" ] && [ ! -L "$PUNCH" ]; then
+    if ! { ticked="$(ns_ticked_boxes "$PUNCH")" && open="$(ns_open_boxes "$PUNCH")"; }; then
+      O_WAITING=1
+      over "- Outcome: unknown $DASH the punch list could not be read"
+      return 0
+    fi
+    stopped="$(ns_stopped_boxes "$PUNCH" 2>/dev/null)" || stopped=0
+  fi
+  if [ "$((ticked + open + stopped))" -eq 0 ]; then
+    over "- Outcome: no items $DASH the punch list holds none"
+    return 0
+  fi
+  _count "$((ticked + open + stopped))" item
+  done_of="$ticked of $COUNTED done"
+  if [ "$((open + stopped))" -gt 0 ]; then
+    O_WAITING=1
+    [ "$open" -eq 0 ] || done_of="$done_of, $open open"
+    [ "$stopped" -eq 0 ] || done_of="$done_of, $stopped stopped at their hard budget"
+    over "- Outcome: unfinished $DASH $done_of"
+    return 0
+  fi
+  # Every item is ticked: a tick whose evidence has problems is a claim, not a verified result.
+  # A check that could not run is a problem too: the Items section says so by name.
+  while IFS=$'\t' read -r label id; do
+    [ -n "$label" ] || continue
+    problems="$(ns_evidence_problems "$WORKSPACE" "$PUNCH" "$label" 2>/dev/null)" || problems=unchecked
+    [ -n "$problems" ] || continue
+    [ "$O_EVIDENCE" -gt 0 ] || { O_EVIDENCE_LABEL="$label"; O_EVIDENCE_ID="$id"; }
+    O_EVIDENCE=$((O_EVIDENCE + 1))
+  done <<EOF
+$(ns_item_rows "$PUNCH" ticked 2>/dev/null)
+EOF
+  checks="$(LC_ALL=C sort -u "$TMPD/verified" | grep -c . || true)"
+  if [ "$O_EVIDENCE" -gt 0 ]; then
+    over "- Outcome: unverified $DASH $done_of, $O_EVIDENCE with evidence problems"
+  elif [ "${checks:-0}" -eq 0 ]; then
+    O_UNCHECKED=1
+    over "- Outcome: unverified $DASH $done_of, no check verified the change"
+  else
+    _count "$checks" check
+    over "- Outcome: complete $DASH $done_of, verified by $COUNTED"
+  fi
+}
+
+# _act_ticked LABEL ID -> ACT_ITEM: a ticked item, linked to its receipt and then to the Items
+# section, or to the section alone. Archive files a ticked item's receipt under the name it has, so
+# that link holds in the filed page; a receipt still under an earlier name is one it renames first.
+# An item that is open or stopped is never linked to its receipt here: that receipt stays live and
+# is renumbered as the items before it are filed, so its section of this page is the link that
+# holds.
+_act_ticked() {
+  local base
+  ACT_ITEM="[$1](#items)"
+  base="$(ns_receipt_base "$WORKSPACE" "$1" "$2")"
+  [ -n "$base" ] && [ -n "$RECEIPTS_DIR" ] || return 0
+  [ -z "$2" ] || [ "$base" = "$(ns_receipt_want "$WORKSPACE" "$1" "$2")" ] || return 0
+  [ -f "$RECEIPTS_DIR/$base.md" ] && [ ! -L "$RECEIPTS_DIR/$base.md" ] || return 0
+  ACT_ITEM="[$1](./$base.md), under [Items](#items)"
+}
+
+# _act_first -> one Act first line: the leading entry of the sections this page rendered, in the
+# order the page puts them to the owner — an item stopped at its budget, a parked decision, a ticked
+# item with evidence problems, an open item, a snag, then ticks no check verified. An entry whose
+# section this view does not render is never named here. With commits, a line about the work
+# carries the range Review first printed. Only a shift with nothing waiting anywhere says so;
+# something waiting in a section this view leaves out prints no line, since "nothing" would be false.
+_act_first() {
+  local label="" finding="" review=""
+  [ -z "$REVIEW_RANGE" ] || review=". Review the shift's commits with \`git log --stat $REVIEW_RANGE\`"
+  case "$SHOWN" in
+    *" parked "*)
+      IFS=$'\t' read -r label _ <<EOF
+$(ns_item_rows "$PUNCH" stopped 2>/dev/null | head -n 1)
+EOF
+      if [ -n "$label" ]; then
+        over "- Act first: [$label](#decisions-for-you) $DASH stopped at its hard budget$review"
+        return 0
+      fi
+      if [ "$P_COUNT" -gt 0 ]; then
+        over "- Act first: ${P_TITLE[0]} $DASH a decision waiting, under [Decisions for you](#decisions-for-you)"
+        return 0
+      fi
+      ;;
+  esac
+  case "$SHOWN" in
+    *" items "*)
+      if [ "$O_EVIDENCE" -gt 0 ]; then
+        _act_ticked "$O_EVIDENCE_LABEL" "$O_EVIDENCE_ID"
+        over "- Act first: $ACT_ITEM $DASH ticked with evidence problems$review"
+        return 0
+      fi
+      ;;
+  esac
+  case "$SHOWN" in
+    *" next "*)
+      IFS=$'\t' read -r label _ <<EOF
+$(ns_item_rows "$PUNCH" open 2>/dev/null | head -n 1)
+EOF
+      if [ -n "$label" ]; then
+        over "- Act first: [$label](#next-step) $DASH still open$review"
+        return 0
+      fi
+      ;;
+  esac
+  case "$SHOWN" in
+    *" snags "*)
+      while IFS="$FS" read -r finding _; do
+        [ -z "$finding" ] || break
+      done <"$TMPD/snags"
+      if [ -n "$finding" ]; then
+        over "- Act first: $finding $DASH not fixed, under [Found but not fixed](#found-but-not-fixed)"
+        return 0
+      fi
+      ;;
+  esac
+  if [ "$O_UNCHECKED" -eq 1 ]; then
+    case "$SHOWN" in
+      *" shift "*) over "- Act first: read what was verified, under [How it ended](#how-it-ended)$review" ;;
+    esac
+    return 0
+  fi
+  if [ "$O_WAITING" -eq 0 ] && [ "$O_EVIDENCE" -eq 0 ] && [ "$P_COUNT" -eq 0 ] && [ ! -s "$TMPD/snags" ]; then
+    over "- Act first: nothing $DASH no item, decision or snag is waiting"
+  fi
+}
+
 # ---------------------------------------------------------------- assembly
 
 _load_ledger
@@ -1514,6 +1670,7 @@ _parked
 _snags
 _building
 _ending
+_verified
 
 add '# Morning receipt'
 add 'Receipts:'
@@ -1570,9 +1727,17 @@ else
     artifact) VIEW_SECTIONS='shift usage items review interruptions parked snags unsupported next' ;;
   esac
 fi
+# The sections are rendered first and the overview is placed above them, so it can only name what
+# this view rendered.
+HEAD="$MD"
+MD=""
+SHOWN=" "
 for _sec in $VIEW_SECTIONS; do
-  _emit_section "$_sec"
+  if _emit_section "$_sec"; then SHOWN="$SHOWN$_sec "; fi
 done
+_outcome
+_act_first
+MD="$HEAD$OVERVIEW$MD"
 # One trailing newline, whichever section came last.
 while :; do
   case "$MD" in
